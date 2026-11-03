@@ -1,0 +1,99 @@
+{
+  "comment": "SUPERSEDED 11-01 11:00 by tune_plan.json. stop=true only so the old auto_tune.py process (started 05:56) exits after the current evals; RUN_tune.bat then starts the new auto_tune.py.",
+  "config": "double_per_dueling",
+  "speed": 3,
+  "steps": 150000,
+  "expect_player_hp": 15482,
+  "eval_episodes": 20,
+  "pass_wins": 10,
+  "tune_seed": 0,
+  "seeds_after_pass": [
+    1,
+    2,
+    3
+  ],
+  "stop": true,
+  "candidates": [
+    {
+      "name": "_enr50",
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31"
+      ],
+      "note": "started by RUN_tune.bat 10-31: race reward lambda 1, enrage curriculum 0.5 at 31%"
+    },
+    {
+      "name": "_enr50_lam025_win50",
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward-lambda",
+        "0.25",
+        "--reward-win-bonus",
+        "50"
+      ],
+      "note": "old reward's exchange rate (boss +345 vs player -87 per full HP => lambda ~0.25, the setup that won before) + win bonus"
+    },
+    {
+      "name": "_enr50_lam025_win50_250k",
+      "steps": 250000,
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward-lambda",
+        "0.25",
+        "--reward-win-bonus",
+        "50"
+      ],
+      "note": "added 11-01 10:06 PST: same as _enr50_lam025_win50, which at 130k was still improving fast (full-fight boss left 0.48 -> 0.28 -> 0.20 per ~25k steps, best 0.023; enrage starts 0.17 vs 0.24 for lambda 1) but had 0 wins: more steps. From scratch (auto_tune cannot extend a run)"
+    },
+    {
+      "name": "_enr50_lam01_win50",
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward-lambda",
+        "0.1",
+        "--reward-win-bonus",
+        "50"
+      ],
+      "note": "added 11-01 10:06 PST: lambda 1 -> 0.25 helped a lot (boss left 0.38 -> 0.20 at ~130k), so try even less weight on the player's HP"
+    },
+    {
+      "name": "_enr50_orig",
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward",
+        "orig"
+      ],
+      "note": "the old reward itself (lib/env.py) + curriculum"
+    },
+    {
+      "name": "_enr50_lam025_win50_eps30k",
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward-lambda",
+        "0.25",
+        "--reward-win-bonus",
+        "50",
+        "--eps-decay",
+        "30000"
+      ],
+      "note": "+ slower exploration decay (epsilon reaches ~0.02 at 30-40k steps with 10000)"
+    }
+  ]
+}

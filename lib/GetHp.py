@@ -13,7 +13,7 @@ PROCESS_VM_READ = 0x0010
 # 中间各层 offset 没变（2026-10-25 用 probe_hp_chains.py 验证）
 HP_BASE_OFFSET = 0x00049184
 PLAYER_HP_CHAIN = [0x4B0, 0x0, 0x58, 0x68, 0x12C]   # 掉血、新开一局、进 boss 房都稳定
-BOSS_HP_CHAIN = [0x6B8, 0x0, 0x18, 0x11C, 0x12C]    # 只在 boss 房里有效，房外读到 0
+BOSS_HP_CHAIN = [0x6B8, 0x0, 0x18, 0x11C, 0x12C]    # boss 所在关卡加载完就有效（还没走进 boss 房也能读到），其他地方读到 0
 
 def EnumProcessModulesEx(hProcess):
     buf_count = 256

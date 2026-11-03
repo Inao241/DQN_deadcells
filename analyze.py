@@ -31,6 +31,15 @@ PRETTY = {
 VALID = ("win", "loss")
 
 
+def full_fight(row):
+    """False for an enrage-curriculum training episode (started with the boss HP lowered)."""
+    v = row.get("boss_start_frac")
+    try:
+        return v in (None, "") or float(v) >= 0.999
+    except (TypeError, ValueError):
+        return True
+
+
 def read_csv(path):
     if not os.path.exists(path):
         return []
@@ -284,7 +293,9 @@ def plot_curves(runs, args):
         for name, dirs in runs:
             curves = []
             for d in dirs:
-                rows = [r for r in read_csv(os.path.join(d, "episodes.csv")) if r.get("outcome") in VALID]
+                # full fights only: enrage-curriculum episodes (boss_start_frac < 1) start at ~31% boss HP
+                rows = [r for r in read_csv(os.path.join(d, "episodes.csv")) if r.get("outcome") in VALID
+                        and full_fight(r)]
                 if len(rows) < 2:
                     continue
                 curves.append((np.array([r["global_step"] for r in rows]),

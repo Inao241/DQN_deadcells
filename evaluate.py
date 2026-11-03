@@ -9,12 +9,24 @@ Writes into --run-dir:
     eval_damage_events.csv   every hit taken during evaluation
     damage_frames/eval_*.png frames before/after every hit (for the damage analysis)
     EVAL_DONE
+    eval_meta.json           settings of this eval (a resumed eval must use the same ones)
+With --tag X every name gets the tag (eval_X.csv, eval_X_damage_events.csv, eval_X_meta.json,
+EVAL_X_DONE, damage_frames/eval_X_*.png), so a second eval of the same run, e.g.
+    python evaluate.py --run-dir runs_long/double_per/seed1 --checkpoint best.pt --tag best
+is kept next to the default one and never touches eval.csv.
+
+An unfinished eval (quit with q, game error, crash) is resumed: re-run the same command and
+it continues from the episodes already in eval.csv. Episodes are independent (fixed policy),
+so a resumed eval is the same experiment. A finished eval (EVAL_DONE), --fresh, or different
+settings start over; the old files are kept as *.old_<time> (frames in
+damage_frames/eval_old_<time>/).
 """
 # Anaconda numpy (MKL) and PyTorch each ship libiomp5md.dll; without this the process aborts with "OMP: Error #15"
 import os as _os
 _os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import argparse
+import csv
 import json
 import os
 import random
@@ -31,14 +43,21 @@ def build_parser():
     p.add_argument("--run-dir", required=True)
     p.add_argument("--episodes", type=int, default=20)
     p.add_argument("--checkpoint", default="final.pt", help="final.pt (default, unbiased) / best.pt / latest.pt")
+    p.add_argument("--tag", default="", help='name of this eval, e.g. "best" -> eval_best.csv, EVAL_BEST_DONE '
+                   '(default "": eval.csv, EVAL_DONE). Use one tag per checkpoint')
     p.add_argument("--eps", type=float, default=0.0, help="exploration during eval (0 = greedy)")
     p.add_argument("--random", action="store_true", help="uniform random agent baseline")
     p.add_argument("--human", action="store_true",
                    help="human baseline: you play with the keyboard, the script only records HP/hits")
     p.add_argument("--seed", type=int, default=1000)
     p.add_argument("--max-episode-steps", type=int, default=5000)
+    p.add_argument("--reward", default=None, choices=list(C.REWARD_MODES),
+                   help="reward used for the logged return (default: the run's own config.json, else race). "
+                        "It does not change how the agent acts")
     p.add_argument("--human-poll-s", type=float, default=0.1)
     p.add_argument("--no-frames", action="store_true", help="do not save damage frames")
+    p.add_argument("--fresh", action="store_true",
+                   help="start over even if an unfinished eval is in --run-dir (default: resume it)")
     p.add_argument("--game-speed", type=float, default=None,
                    help="default: the speed the run was trained at (2.0 for --random), 1.0 for --human; 0 = don't touch")
     C.add_guard_args(p)
@@ -79,10 +98,103 @@ class _HumanSession:
             new_bhp = bhp  # boss pointer is gone after death: keep the last real value
         s.state, s.player_hp, s.boss_hp = new_state, new_php, new_bhp
         return C.StepResult(0.0, done, win, prev_state, new_state, php, new_php, bhp, new_bhp,
-                            max(0, php - new_php), t1 - t0, t2 - t1, s.boss_max_hp)
+                            max(0, php - new_php), t1 - t0, t2 - t1, s.boss_max_hp, s.capture_interrupted)
 
     def force_end_episode(self):
         pass
+
+
+def eval_names(tag=""):
+    """File names of one eval: tag "" -> eval.csv ..., tag "best" -> eval_best.csv ..."""
+    t = ("_" + tag) if tag else ""
+    return dict(csv="eval%s.csv" % t, dmg="eval%s_damage_events.csv" % t, done="EVAL%s_DONE" % t.upper(),
+                meta="eval%s_meta.json" % t, prefix="eval%s_" % t)
+
+
+def eval_files(tag=""):
+    n = eval_names(tag)
+    return (n["csv"], n["dmg"], n["done"], n["meta"])
+
+
+EVAL_FILES = eval_files("")  # the default eval (kept for other scripts)
+
+
+def _read_rows(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _archive(run_dir, tag=""):
+    """Keep an old eval as *.old_<time> (never overwrite an earlier backup)."""
+    files, prefix = eval_files(tag), eval_names(tag)["prefix"]
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    base, n = stamp, 1
+    while any(os.path.exists(os.path.join(run_dir, "%s.old_%s" % (x, stamp))) for x in files):
+        n += 1
+        stamp = "%s_%d" % (base, n)
+    for name in files:
+        path = os.path.join(run_dir, name)
+        if os.path.exists(path):
+            os.replace(path, "%s.old_%s" % (path, stamp))
+    # the new eval reuses the frame names (eval_ep00000_...): move the old ones aside
+    # (only this tag's frames: eval_ep* for the default eval, eval_best_ep* for --tag best)
+    frame_dir = os.path.join(run_dir, "damage_frames")
+    old = [f for f in os.listdir(frame_dir) if f.startswith(prefix + "ep") and f.endswith(".png")] if os.path.isdir(frame_dir) else []
+    if old:
+        dest = os.path.join(frame_dir, prefix + "old_" + stamp)
+        os.makedirs(dest, exist_ok=True)
+        for f in old:
+            os.replace(os.path.join(frame_dir, f), os.path.join(dest, f))
+
+
+def _prepare_resume(run_dir, meta, fresh, tag=""):
+    """Returns the eval.csv rows to continue from ([] = start over).
+
+    Drops what an unfinished last episode left behind (hits in eval_damage_events.csv
+    and their frames, without a row in eval.csv), so the files stay consistent."""
+    names = eval_names(tag)
+    rows = _read_rows(os.path.join(run_dir, names["csv"]))
+    meta_path = os.path.join(run_dir, names["meta"])
+    reason = None
+    if fresh:
+        reason = "--fresh"
+    elif os.path.exists(os.path.join(run_dir, names["done"])):
+        reason = "the previous eval had finished"
+    elif rows and any(r.get("agent") != meta["agent"] or r.get("checkpoint", "") != meta["checkpoint"] for r in rows):
+        reason = "%s is from a different agent/checkpoint" % names["csv"]
+    elif rows and os.path.exists(meta_path):
+        with open(meta_path) as f:
+            old = json.load(f)
+        diff = [k for k in meta if old.get(k) != meta[k]]
+        if diff:
+            reason = "settings changed: " + ", ".join("%s %r -> %r" % (k, old.get(k), meta[k]) for k in diff)
+    if reason:
+        if any(os.path.exists(os.path.join(run_dir, n)) for n in eval_files(tag)):
+            print("starting a new eval (%s); old files kept as *.old_<time>" % reason)
+            _archive(run_dir, tag)
+        return []
+    dmg_path = os.path.join(run_dir, names["dmg"])
+    episodes = {r["episode"] for r in rows}
+    dmg = _read_rows(dmg_path)
+    orphans = [r for r in dmg if r["episode"] not in episodes]
+    if orphans:  # hits of the episode that was cut off
+        part_dir = os.path.join(run_dir, "damage_frames", "_unfinished_episodes")
+        for r in orphans:
+            src = os.path.join(run_dir, "damage_frames", r.get("frames") or "")
+            if r.get("frames") and os.path.exists(src):
+                os.makedirs(part_dir, exist_ok=True)
+                os.replace(src, os.path.join(part_dir, r["frames"]))
+        with open(dmg_path, newline="") as f:
+            fields = csv.DictReader(f).fieldnames
+        tmp = dmg_path + ".tmp"
+        with open(tmp, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(r for r in dmg if r["episode"] in episodes)
+        os.replace(tmp, dmg_path)
+    return rows
 
 
 def main(argv=None, session_factory=None, check_keys=None):
@@ -103,24 +215,42 @@ def main(argv=None, session_factory=None, check_keys=None):
         learner.move_net.eval()
     if args.game_speed is None:
         args.game_speed = 1.0 if agent_kind == "human" else (cfg.get("game_speed", 2.0) if learner else 2.0)
+    rcfg = dict(reward="race", reward_lambda=1.0, reward_win_bonus=0.0)
+    if learner:  # same reward as the run was trained with (runs older than these keys: "orig")
+        rcfg = {k: cfg.get(k, C.LEGACY_CONFIG[k]) for k in rcfg}
+    if args.reward is not None:
+        rcfg["reward"] = args.reward
 
-    for name in ("eval.csv", "eval_damage_events.csv", "EVAL_DONE"):  # fresh eval each time
-        path = os.path.join(args.run_dir, name)
-        if os.path.exists(path):
-            os.replace(path, path + ".old")
+    meta = dict(agent=agent_kind, checkpoint=args.checkpoint if learner else "",
+                eps=args.eps if agent_kind == "model" else None, game_speed=args.game_speed,
+                max_episode_steps=args.max_episode_steps, python_exe=sys.executable, **rcfg)
+    names = eval_names(args.tag)
+    prev = _prepare_resume(args.run_dir, meta, args.fresh, args.tag)
+    C.write_json(os.path.join(args.run_dir, names["meta"]), meta)
+    episode, n_counted, wins, global_step = -1, 0, 0, 0
+    if prev:
+        episode = max(int(r["episode"]) for r in prev)
+        n_counted = sum(r["outcome"] != "capture_lost" for r in prev)
+        wins = sum(r["outcome"] == "win" for r in prev)
+        global_step = int(prev[-1]["global_step"])
+        C.seed_everything(args.seed + 7919 * len(prev))  # don't replay the random actions of episode 0
+        random.seed(args.seed + 7919 * len(prev))
+        print("resuming eval: %d/%d episodes already done (%d wins)" % (n_counted, args.episodes, wins))
 
-    ep_log = C.CsvLogger(os.path.join(args.run_dir, "eval.csv"), ["agent", "checkpoint"] + C.EPISODE_FIELDS)
-    dmg = C.DamageRecorder(args.run_dir, "eval_damage_events.csv",
-                           frame_prob=0.0 if args.no_frames else 1.0, prefix="eval_")
-    session = (session_factory or (lambda: C.GameSession(resize_window=not args.no_resize_window, game_speed=args.game_speed)))()
+    ep_log = C.CsvLogger(os.path.join(args.run_dir, names["csv"]), ["agent", "checkpoint"] + C.EPISODE_FIELDS)
+    dmg = C.DamageRecorder(args.run_dir, names["dmg"],
+                           frame_prob=0.0 if args.no_frames else 1.0, prefix=names["prefix"])
+    session = (session_factory or (lambda: C.GameSession(
+        resize_window=not args.no_resize_window, game_speed=args.game_speed, **rcfg)))()
     if agent_kind == "human":
         session = _HumanSession(session, args.human_poll_s)
 
     guard = C.RunGuard(args.expect_player_hp, 0 if agent_kind == "human" else args.preflight_s,
                        max_glitches=args.max_glitches)
-    wins, global_step, code = 0, 0, 0
+    code = 0
     try:
-        for episode in range(args.episodes):
+        while n_counted < args.episodes:  # capture_lost episodes are replaced, everything else counts
+            episode += 1
             session.reset()
             guard.after_reset(getattr(session, "inner", session))  # human: write through to the real session
             ep = C.EpisodeStats()
@@ -139,26 +269,31 @@ def main(argv=None, session_factory=None, check_keys=None):
                 res = session.step(move, action)
                 global_step += 1
                 glitch = C.is_glitch_win(res, ep.steps)
+                lost = res.interrupted
                 truncated = (not res.done) and (ep.steps + 1) >= args.max_episode_steps
-                dmg.observe(episode, ep, global_step, move, action, res, res.done and not res.win)
+                if not lost:  # damage over a capture outage is not one hit
+                    dmg.observe(episode, ep, global_step, move, action, res, res.done and not res.win)
                 ep.add_step(move, action, res.reward, t_select, res.t_env, res.t_capture, 0.0, None)
-                if res.done or truncated or glitch:
+                if res.done or truncated or glitch or lost:
                     break
             session.Actions.Nothing()
-            outcome = "glitch" if glitch else ("truncated" if truncated else ("win" if res.win else "loss"))
+            outcome = C.episode_outcome(res, glitch, truncated)
             wins += outcome == "win"
+            n_counted += outcome != "capture_lost"
             row = ep.row(episode, global_step, outcome, session, args.eps if agent_kind == "model" else 1.0)
             row.update(agent=agent_kind, checkpoint=args.checkpoint if learner else "")
             ep_log.write(row)
             guard.check_episode(outcome, ep.steps)
             print("eval episode %d/%d: %s, boss HP left %.1f%%, hits %d" % (
-                episode + 1, args.episodes, outcome, 100 * session.boss_frac, ep.n_hits))
-            if glitch or truncated:
+                n_counted, args.episodes, outcome, 100 * session.boss_frac, ep.n_hits))
+            if outcome in ("glitch", "truncated") or (outcome == "capture_lost" and not res.done):
                 session.force_end_episode()
-        C.write_json(os.path.join(args.run_dir, "EVAL_DONE"),
-                     dict(episodes=args.episodes, wins=wins, agent=agent_kind, game_speed=args.game_speed))
+        C.write_json(os.path.join(args.run_dir, names["done"]),
+                     dict(episodes=args.episodes, wins=wins, agent=agent_kind, checkpoint=meta["checkpoint"],
+                          tag=args.tag, game_speed=args.game_speed,
+                          env=C.env_info()))
     except KeyboardInterrupt:
-        print("\nevaluation stopped by user")
+        print("\nevaluation stopped by user (re-run the same command to continue from episode %d)" % (n_counted + 1))
         code = 2
     except RuntimeError as e:
         print("\nGAME ERROR:", e)
@@ -166,9 +301,10 @@ def main(argv=None, session_factory=None, check_keys=None):
     finally:
         ep_log.close()
         dmg.log.close()
-    print("win rate: %d/%d" % (wins, args.episodes))
+    print("win rate: %d/%d%s" % (wins, args.episodes, " (%s)" % args.checkpoint if learner else ""))
     return code
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    C.require_dqn_env()
+    C.hard_exit(main())

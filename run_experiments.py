@@ -7,9 +7,15 @@
 Order is seed-major (all configs for seed 0, then seed 1, ...), so if you run
 out of time you still have a complete comparison for the seeds that finished.
 Finished runs (DONE + EVAL_DONE) are skipped, so just re-run after a crash.
-The queue stops if a run is quit with q or hits a game error.
+The queue stops if a run is quit with q or hits a game error. Re-running continues:
+an unfinished evaluation resumes from the episodes it already has, and an unfinished
+training run continues from its resume.pt (saved on q / game errors, and every 20
+episodes in case the process is killed). p pauses without stopping the queue.
+Must run in the conda env "DQN" (RUN_paper.bat activates it); keep the monitor on and the
+screen unlocked the whole time - screen capture stops otherwise.
 """
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -33,11 +39,33 @@ def log(msg, root):
         f.write(line + "\n")
 
 
-def run(cmd, root):
+def speed_mismatches(queue, root, speed):
+    """Runs in this queue that were started at another game speed. The speed changes the
+    environment (game time per agent step), so one runs/ folder must hold one speed only."""
+    bad = []
+    for name, _, seed in queue:
+        d = os.path.join(root, name, "seed%d" % seed)
+        for fn in ("config.json", "eval_meta.json"):
+            try:
+                with open(os.path.join(d, fn)) as f:
+                    s = json.load(f).get("game_speed")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if s is not None and float(s) != float(speed):
+                bad.append("%s (%s: game_speed %s)" % (d, fn, s))
+    return bad
+
+
+def run(cmd, root, marker):
+    """Run one step. `marker` (DONE / EVAL_DONE) is only written when the step really
+    finished, so a crash while Python shuts down afterwards does not stop the queue."""
     log("RUN " + " ".join(cmd), root)
     t0 = time.time()
     code = subprocess.call(cmd)
     log("exit %d after %.1f min" % (code, (time.time() - t0) / 60), root)
+    if code != 0 and os.path.exists(marker):
+        log("%s was written, so the run finished; treating exit %d as success" % (os.path.basename(marker), code), root)
+        code = 0
     return code
 
 
@@ -48,6 +76,8 @@ def main():
     p.add_argument("--max-steps", type=int, default=80000)
     p.add_argument("--eval-episodes", type=int, default=20)
     p.add_argument("--random-baseline", type=int, default=1, help="also evaluate a random agent once (1/0)")
+    p.add_argument("--random-last", type=int, default=0, choices=[0, 1],
+                   help="1 = put the random baseline eval at the END of the queue instead of first")
     p.add_argument("--game-speed", type=float, default=2.0, help="0 = don't touch (e.g. using Cheat Engine)")
     p.add_argument("--runs-root", default="runs")
     p.add_argument("--plan", action="store_true", help="print the queue and exit")
@@ -58,28 +88,44 @@ def main():
     os.chdir(os.path.dirname(os.path.abspath(__file__)))  # paths below are relative to this folder
     os.makedirs(args.runs_root, exist_ok=True)
     py = sys.executable
+    if not args.plan:
+        import ablation_common as C  # imported here: --plan works without torch
+        C.require_dqn_env()  # every run must use the same torch / dxcam versions
+    title = (lambda text: C.set_console_title(text)) if not args.plan else (lambda text: None)
 
     queue = []
-    if args.random_baseline:
-        queue.append(("random", None, 0))
     for seed in args.seeds:
         for name in args.configs:
             queue.append((name, CONFIGS[name], seed))
+    if args.random_baseline:
+        queue.insert(len(queue) if args.random_last else 0, ("random", None, 0))
 
+    mism = speed_mismatches(queue, args.runs_root, args.game_speed)
     if args.plan:
-        for name, flags, seed in queue:
+        for m in mism:
+            print("WARNING: not %gx: %s" % (args.game_speed, m))
+        for i, (name, flags, seed) in enumerate(queue):
             d = os.path.join(args.runs_root, name, "seed%d" % seed)
             done = os.path.exists(os.path.join(d, "EVAL_DONE"))
-            print("%-22s seed %d  %s" % (name, seed, "done" if done else "todo"))
+            print("%2d/%d  %-22s seed %d  %s" % (i + 1, len(queue), name, seed, "done" if done else "todo"))
         return 0
 
-    for name, flags, seed in queue:
+    if mism:
+        log("stopping: --game-speed %g but these runs used another speed (use another --runs-root): %s"
+            % (args.game_speed, "; ".join(mism)), args.runs_root)
+        return 6
+    n_done = sum(os.path.exists(os.path.join(args.runs_root, n, "seed%d" % s, "EVAL_DONE")) for n, _, s in queue)
+    log("queue: %d runs, %d already done" % (len(queue), n_done), args.runs_root)
+    for i, (name, flags, seed) in enumerate(queue):
         d = os.path.join(args.runs_root, name, "seed%d" % seed)
+        pos = "%d/%d" % (i + 1, len(queue))  # 1-based position in the whole queue (done runs included)
         if name == "random":
             if not os.path.exists(os.path.join(d, "EVAL_DONE")):
+                title("[%s random seed%d] eval" % (pos, seed))
                 code = run([py, "evaluate.py", "--random", "--run-dir", d, "--seed", str(seed),
                             "--episodes", str(args.eval_episodes), "--game-speed", str(args.game_speed),
-                            "--expect-player-hp", str(args.expect_player_hp)], args.runs_root)
+                            "--expect-player-hp", str(args.expect_player_hp)], args.runs_root,
+                           os.path.join(d, "EVAL_DONE"))
                 if code != 0:
                     log("stopping queue", args.runs_root)
                     return code
@@ -89,18 +135,20 @@ def main():
             cmd = [py, "train_ablation.py", "--run-dir", d, "--seed", str(seed),
                    "--double", str(double), "--per", str(per), "--dueling", str(dueling),
                    "--max-steps", str(args.max_steps), "--game-speed", str(args.game_speed),
-                   "--expect-player-hp", str(args.expect_player_hp)] + args.extra.split()
-            code = run(cmd, args.runs_root)
+                   "--expect-player-hp", str(args.expect_player_hp), "--queue-pos", pos] + args.extra.split()
+            code = run(cmd, args.runs_root, os.path.join(d, "DONE"))
             if code != 0:
                 log("stopping queue (fix the game, then re-run the same command)", args.runs_root)
                 return code
         if not os.path.exists(os.path.join(d, "EVAL_DONE")):
+            title("[%s %s seed%d] eval" % (pos, name, seed))
             code = run([py, "evaluate.py", "--run-dir", d, "--episodes", str(args.eval_episodes),
                         "--game-speed", str(args.game_speed), "--expect-player-hp", str(args.expect_player_hp)],
-                       args.runs_root)
+                       args.runs_root, os.path.join(d, "EVAL_DONE"))
             if code != 0:
                 log("stopping queue", args.runs_root)
                 return code
+    title("experiment queue: ALL DONE")
     log("ALL DONE - now run: python analyze.py && python analyze_damage.py", args.runs_root)
     return 0
 

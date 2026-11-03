@@ -1,0 +1,121 @@
+{
+  "comment": "Read by auto_tune.py (11-01 11:00 on) before every new training run. Edit candidates / seeds_after_pass / stop any time. Folder: runs_tune/<config>_<speed>x<name>/seed<k>. A failed candidate whose 'steps' is raised is extended in place (earlier result kept in <run>/at_<k>k/). 11-02: the buffer candidate passed (seed 0: 15/20 and 17/20), so seeds 1-3 are trained with it. The other candidates stay skipped.",
+  "config": "double_per_dueling",
+  "speed": 3,
+  "steps": 150000,
+  "expect_player_hp": 15482,
+  "eval_episodes": 20,
+  "pass_wins": 10,
+  "tune_seed": 0,
+  "seeds_after_pass": [1, 2, 3],
+  "stop": false,
+  "candidates": [
+    {
+      "name": "_enr50_lam025_win50_buf30k_te2",
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward-lambda",
+        "0.25",
+        "--reward-win-bonus",
+        "50",
+        "--capacity",
+        "30000",
+        "--train-every",
+        "2"
+      ],
+      "note": "added 11-01: more learning per game step. 10k buffer = ~11 min of play (~13 episodes). 30k, not 50k: states are float32 on the GPU (256 KB each), so 50k = 12.8 GB and does not fit next to the 6.8 GB already used of 16.3 GB. 11-01: gear and mutations changed, so this is the first baseline of the new setup; the old runs are not comparable"
+    },
+    {
+      "name": "_enr50",
+      "skip": true,
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31"
+      ],
+      "note": "started by RUN_tune.bat 10-31: race reward lambda 1, enrage curriculum 0.5 at 31%"
+    },
+    {
+      "name": "_enr50_lam025_win50",
+      "skip": true,
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward-lambda",
+        "0.25",
+        "--reward-win-bonus",
+        "50"
+      ],
+      "note": "old reward's exchange rate (boss +345 vs player -87 per full HP => lambda ~0.25, the setup that won before) + win bonus | 11-01 11:00: eval at 150k won 1 game (first real win with the new code; full-fight boss left 0.20 at 130k and still falling) -> extended in place to 250k (150k result kept in at_151k/) | 11-01: stopped at 204551 steps (old gear and mutations), run folder is gone. Removing 'skip' would train it from scratch",
+      "steps": 250000
+    },
+    {
+      "name": "_enr50_lam01_win50",
+      "skip": true,
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward-lambda",
+        "0.1",
+        "--reward-win-bonus",
+        "50"
+      ],
+      "note": "added 11-01 10:06 PST: lambda 1 -> 0.25 helped a lot (boss left 0.38 -> 0.20 at ~130k), so try even less weight on the player's HP"
+    },
+    {
+      "name": "_enr50_lam025_win50_g995",
+      "skip": true,
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward-lambda",
+        "0.25",
+        "--reward-win-bonus",
+        "50",
+        "--gamma",
+        "0.995"
+      ],
+      "note": "added 11-01: same reward as _enr50_lam025_win50, longer horizon. gamma 0.99 sees ~100 steps (18 s game time) of a ~1100-step fight, so the win bonus is worth 2.5 at 300 steps before the win; 0.995 makes that ~11"
+    },
+    {
+      "name": "_enr50_orig",
+      "skip": true,
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward",
+        "orig"
+      ],
+      "note": "the old reward itself (lib/env.py) + curriculum"
+    },
+    {
+      "name": "_enr50_lam025_win50_eps30k",
+      "skip": true,
+      "args": [
+        "--enrage-start-prob",
+        "0.5",
+        "--enrage-start-frac",
+        "0.31",
+        "--reward-lambda",
+        "0.25",
+        "--reward-win-bonus",
+        "50",
+        "--eps-decay",
+        "30000"
+      ],
+      "note": "+ slower exploration decay (epsilon reaches ~0.02 at 30-40k steps with 10000)"
+    }
+  ]
+}

@@ -53,8 +53,11 @@ An abort saves the data, exits with code 3 and stops the queue; fix the game, re
 
 Order: random baseline, then all configs for seed 0, then seed 1, then seed 2.
 Press `q` to stop (the queue stops too); re-run the same command to continue.
-A half-finished run is moved to `*_incomplete_<time>` and restarted from scratch
-(runs are never resumed mid-way, so every run is a clean experiment).
+A training run stopped with `q` (or a game error / crash) continues from its `resume.pt`
+(nets, optimizer, replay buffer, RNG state; saved on exit and every 20 episodes), so the
+run is the same experiment; the episode that was cut off gets no row in `episodes.csv`.
+A half-finished run without `resume.pt`, or with different hyperparameters, is moved to
+`*_incomplete_<time>` and restarted from scratch (`--fresh` forces that).
 `runs/queue_log.txt` records everything.
 
 Optional 2x2 Dueling ablation: add `--configs dqn double double_per double_dueling double_per_dueling`.

@@ -363,6 +363,14 @@ if __name__ == '__main__':
     win = pygetwindow.getWindowsWithTitle('Dead Cells')[0]
     win.size = (960, 540)
 
+    # 2x game speed through Cheat Engine's speedhack DLL (no CE window needed).
+    # lib/env.py's reset timings assume 2x. Set to 0 if you turn on CE's speedhack by hand.
+    GAME_SPEED = 2.0
+    if GAME_SPEED:
+        import speedhack
+        speedhack.set_speed(GAME_SPEED)
+        print('game speed: %.2fx' % GAME_SPEED)
+
     agent = Agent(buffer)
     # agent.get_screen.show()
     # best_mean_reward = None

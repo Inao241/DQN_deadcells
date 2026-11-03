@@ -2,6 +2,7 @@
 # You can define your actions here
 
 from lib.SendKey import PressKey, ReleaseKey
+from lib import timing  # key holds scale with the game speed (2x = unchanged)
 
 import time
 import cv2
@@ -31,21 +32,21 @@ def Nothing():
 def Move_Left():
     Nothing()
     PressKey(LEFT_ARROW)
-    time.sleep(0.01)
+    timing.gsleep(0.01)
 
 
 # 2
 def Move_Right():
     Nothing()
     PressKey(RIGHT_ARROW)
-    time.sleep(0.01)
+    timing.gsleep(0.01)
 
 
 # 3
 def Attack():
     Nothing()
     PressKey(NUM_1)
-    time.sleep(0.05)
+    timing.gsleep(0.05)
     ReleaseKey(NUM_1)
     Nothing()
 
@@ -53,7 +54,7 @@ def Attack():
 # 4
 def Jump():
     PressKey(UP_ARROW)
-    time.sleep(0.05)
+    timing.gsleep(0.05)
     ReleaseKey(UP_ARROW)
     Nothing()
 
@@ -61,7 +62,7 @@ def Jump():
 # 5
 def Roll():
     PressKey(L_SHIFT)
-    time.sleep(0.05)
+    timing.gsleep(0.05)
     ReleaseKey(L_SHIFT)
 
 
@@ -70,12 +71,12 @@ def Shield():
 
     Nothing()
     PressKey(NUM_2)
-    time.sleep(0.05)
+    timing.gsleep(0.05)
     ReleaseKey(NUM_2)
 
 
 def Nothing_action():
-    time.sleep(0.05)
+    timing.gsleep(0.05)
 
 
 # List for action functions

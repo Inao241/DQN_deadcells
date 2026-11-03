@@ -258,6 +258,19 @@ class Learner:
             action_opt=self.action_opt.state_dict(), move_opt=self.move_opt.state_dict(),
             updates=self.updates, cfg=self.cfg, extra=extra or {}), path)
 
+    def full_state(self):
+        """Everything needed to continue training exactly (resume.pt): nets, target nets,
+        Adam state and the update counter."""
+        return dict(action_net=self.action_net.state_dict(), action_tgt=self.action_tgt.state_dict(),
+                    move_net=self.move_net.state_dict(), move_tgt=self.move_tgt.state_dict(),
+                    action_opt=self.action_opt.state_dict(), move_opt=self.move_opt.state_dict(),
+                    updates=self.updates)
+
+    def load_full_state(self, st):
+        for k in ("action_net", "action_tgt", "move_net", "move_tgt", "action_opt", "move_opt"):
+            getattr(self, k).load_state_dict(st[k])
+        self.updates = st["updates"]
+
     def load(self, path):
         ck = torch.load(path, map_location=self.device)
         self.action_net.load_state_dict(ck["action_net"])
@@ -271,8 +284,11 @@ class Learner:
 StepResult = collections.namedtuple(
     "StepResult",
     ["reward", "done", "win", "prev_state", "new_state", "prev_player_hp", "new_player_hp",
-     "prev_boss_hp", "new_boss_hp", "damage_taken", "t_env", "t_capture", "boss_max_hp"],
+     "prev_boss_hp", "new_boss_hp", "damage_taken", "t_env", "t_capture", "boss_max_hp", "interrupted"],
+    defaults=(False,),
 )
+# interrupted = screen capture was lost at some point in this episode (screen locked, monitor
+# off...): the game kept running without the agent, so the episode is ended and not learned from.
 
 # lib/env.py calls it a win as soon as the boss HP reads <= 1. A real kill always comes
 # from a low boss HP (one hit is ~0.2-0.6% of the boss's max), so a "win" straight from
@@ -289,17 +305,80 @@ def is_glitch_win(res, steps_so_far):
     return res.prev_boss_hp > GLITCH_WIN_MIN_PREV_BOSS_FRAC * max(res.boss_max_hp or 1, 1)
 
 
+# --------------------------------------------------------------------------- reward
+# "orig": lib/env.py's reward, unchanged (boss damage/2000*3, player damage/1000*5 capped,
+#   +0.1 for shield/roll/jump when not hit, -0.01 per step, -10 death, +100 win, clip +-5).
+# "race" (default since 2026-10-31): with b, p = boss / player HP as a fraction of this
+#   episode's max HP,
+#       r_t = 100 * [(b_{t-1} - b_t) - lambda * (p_{t-1} - p_t)]  (+ win_bonus on a real win).
+#   Summed over an episode (gamma = 1) this telescopes to 100 * [(1 - b_T) - lambda * (1 - p_T)]:
+#   a loss scores 100 * (1 - boss HP left) - 100 * lambda, linear in the paper's main metric. With
+#   lambda = 1 and no win bonus a loss is -100 * (boss HP left) and a win +100 * (player HP left),
+#   so the sign of the return is the outcome; with other lambdas it is not (a loss can be positive)
+#   and returns can't be compared across lambdas. No dodge bonus, no time penalty, and the
+#   boss's varying max HP (205k-247k) no longer changes how much a kill is worth.
+REWARD_MODES = ("orig", "race")
+RACE_SCALE = 100.0
+RACE_MAX_BOSS_STEP = 0.05    # one real hit is 0.2-0.6% of the boss: a bigger one-step change is a misread
+RACE_MAX_PLAYER_STEP = 0.30  # biggest real hit in the old runs: 1686 HP = 11% of 15482
+# runs started before these settings existed used lib/env.py's reward
+LEGACY_CONFIG = {"reward": "orig", "reward_lambda": 1.0, "reward_win_bonus": 0.0,
+                 "enrage_start_prob": 0.0, "enrage_start_frac": 0.31}
+
+# --------------------------------------------------------------------------- enrage curriculum
+# The boss (The Concierge) enrages below 30% HP. 2026-10-31, double_per_dueling seed0 at 5x, last
+# 30k of 137k steps: 93% of episodes got the boss below 30%, but after that the agent was hit 6x
+# as often (0.12 vs 0.02 hits per step), lived ~130 steps and took only ~3% more boss HP. That
+# phase is ~19% of the experience and only comes at the end of a long fight. With
+# --enrage-start-prob q, a training episode starts (with probability q) with the boss HP written
+# down to --enrage-start-frac x its max, just above the threshold, so the first hits push it into
+# the enraged phase. The max HP is read before the write, so the net's boss-HP input and the race
+# reward stay correct. Only training uses it; eval always plays full fights. episodes.csv logs
+# boss_start_frac (1.0 = full fight); learning curves and best.pt use full fights only.
+FULL_FIGHT_MIN_START = 0.999
+
+
+def race_reward(prev_php, new_php, prev_bhp, new_bhp, player_max, boss_max, died, won,
+                lam=1.0, win_bonus=0.0):
+    """One step of the "race" reward. died / won: the episode really ended this step.
+    A dead player reads 1 HP (not 0) and a killed boss reads <= 1, so both count as 0.
+    Returns (reward, misread): a one-step change too big to be a real hit gets 0 instead."""
+    p0, b0 = prev_php / player_max, prev_bhp / boss_max
+    p1 = 0.0 if died else new_php / player_max
+    b1 = 0.0 if won else new_bhp / boss_max
+    db, dp, misread = b0 - b1, p0 - p1, False
+    if abs(db) > RACE_MAX_BOSS_STEP and not won:  # a glitched "win" is caught by is_glitch_win()
+        db, misread = 0.0, True
+    if abs(dp) > RACE_MAX_PLAYER_STEP and not died:
+        dp, misread = 0.0, True
+    r = RACE_SCALE * (db - lam * dp)
+    if won:
+        r += win_bonus
+    return r, misread
+
+
 class GameSession:
     """Thin wrapper around the original env/screen/HP code that adds timing
-    and damage bookkeeping. Game logic and reward are unchanged."""
+    and damage bookkeeping. Game logic is unchanged; the reward is lib/env.py's
+    ("orig") or the HP-race reward ("race", see race_reward)."""
 
-    def __init__(self, resize_window=True, game_speed=None):
-        from lib import GetScreen, Actions, env, GetHp  # imported here so the self-test can mock them
+    def __init__(self, resize_window=True, game_speed=None, reward="race", reward_lambda=1.0,
+                 reward_win_bonus=0.0):
+        if reward not in REWARD_MODES:
+            raise ValueError("reward must be one of %s, not %r" % (REWARD_MODES, reward))
+        self.reward_mode, self.reward_lambda, self.reward_win_bonus = reward, reward_lambda, reward_win_bonus
+        self.n_reward_misreads = 0
+        from lib import GetScreen, Actions, env, GetHp, timing  # imported here so the self-test can mock them
         self.Actions = Actions
+        self.timing = timing
+        # all game-time waits (key holds, reset, recovery walk) were tuned at 2x: scale them by 2/speed
+        self.time_scale = timing.set_game_speed(game_speed)
+        self.n_resets, self.reset_s, self.n_reset_recoveries = 0, 0.0, 0
+        self.n_walk_extended, self.walk_extra_s = 0, 0.0  # resets whose walk had to go on until the boss HP showed
         if game_speed:  # None/0 = leave the game speed alone (e.g. if you still use Cheat Engine)
             import speedhack
             speedhack.set_speed(game_speed)
-            print("game speed: %.2fx" % game_speed)
+            print("game speed: %.2fx (game-time waits x%.2f)" % (game_speed, self.time_scale))
         if resize_window:
             import pygetwindow
             # exact title: getWindowsWithTitle() matches substrings and can pick
@@ -310,6 +389,9 @@ class GameSession:
             wins[0].size = (960, 540)
             time.sleep(0.5)
         self.screen = GetScreen.GetScreen()
+        self.screen.on_lost = Actions.Nothing  # capture outage: release all keys while we wait
+        self._lost_mark = getattr(self.screen, "n_lost", 0)
+        keep_system_awake()
         self.env = env.env()
         self.hp = GetHp.Hp_getter()
         self.state = None
@@ -317,28 +399,70 @@ class GameSession:
         self.boss_hp = None
         self.player_max_hp = None
         self.boss_max_hp = None
+        self.boss_start_frac = 1.0
+
+    def _count_walk(self):
+        extra = getattr(self.env, "last_walk_extra_s", 0.0) or 0.0
+        if extra > 0:
+            self.n_walk_extended += 1
+            self.walk_extra_s += extra
 
     def record_max_hp(self):
         """Call right after reset: the HP at the start of the fight is this episode's max."""
         self.player_max_hp = max(self.player_hp, 1)
         self.boss_max_hp = max(self.boss_hp, 1)
+        self.boss_start_frac = 1.0
+
+    def start_from_boss_frac(self, frac, tol=0.02, rereads=10):
+        """Enrage curriculum: write the boss HP down to frac x its max (call after RunGuard's
+        after_reset, so boss_max_hp is the real max). Returns True if the read-back matches.
+        If the write does not take, the episode simply stays a full fight (logged as such)."""
+        target = max(2, int(round(frac * self.boss_max_hp)))
+        self.hp.set_boss_hp(target)
+        b = None
+        for _ in range(rereads):
+            b = self.hp.get_boss_hp()
+            if abs(b - target) <= tol * self.boss_max_hp:
+                break
+            time.sleep(0.05)
+        else:
+            print("\nWARNING: enrage start: wrote boss HP %d but it reads %s - playing a full fight" % (target, b))
+            if b and 1 < b <= self.boss_max_hp:
+                self.boss_hp = b
+                self.boss_start_frac = b / self.boss_max_hp
+            return False
+        self.boss_hp = b
+        self.boss_start_frac = b / self.boss_max_hp
+        self.state = self.screen.grab()  # the frames should show the lowered HP bar
+        return True
+
+    @property
+    def capture_interrupted(self):
+        """True if screen capture was lost since the start of the current episode's reset."""
+        return getattr(self.screen, "n_lost", 0) != self._lost_mark
 
     def reset(self, max_recover=3):
+        self._lost_mark = getattr(self.screen, "n_lost", 0)
+        t_reset = time.time()
         self.env._reset()
+        self._count_walk()
         tries = 0
-        # same recovery as the original train.py: if we are not in the boss room, walk back in
-        while not self.hp.get_boss_hp():
+        # Not in the boss room: try again without ever walking left. The original train.py walked
+        # right 8 + left 5.5, which ended left of the yellow door; walking right from there the next
+        # reset entered that door, not the Concierge door (right of it) it has to enter, 2026-11-01.
+        while getattr(self.env, "door_missed", False) or not self.hp.get_boss_hp():
             tries += 1
             if tries > max_recover:
                 raise RuntimeError("Could not enter the boss room after %d recovery attempts" % max_recover)
-            time.sleep(1)
-            self.Actions.Move_Right()
-            time.sleep(8)
-            self.Actions.Nothing()
-            self.Actions.Move_Left()
-            time.sleep(5.5)
-            self.Actions.Nothing()
-            self.env._reset()
+            self.n_reset_recoveries += 1
+            print("\nreset: not in the boss room, recovery %d/%d" % (tries, max_recover))
+            if getattr(self.env, "door_missed", False):
+                self.env.retry_door(step_right=tries > 1)
+            else:  # the walk was done (speeds other than 3x walk even if the R was lost)
+                self.env._reset()
+            self._count_walk()
+        self.n_resets += 1
+        self.reset_s += time.time() - t_reset
         self.player_hp = self.hp.get_self_hp()
         self.boss_hp = self.hp.get_boss_hp()
         self.record_max_hp()
@@ -364,22 +488,34 @@ class GameSession:
             # once the player is dead the boss pointer chain no longer resolves (reads 0);
             # keep the last real value so boss_hp_frac_end isn't logged as "boss killed"
             new_bhp = prev_bhp
+        if self.reward_mode == "race":
+            reward, misread = race_reward(prev_php, new_php, prev_bhp, new_bhp, self.player_max_hp,
+                                          self.boss_max_hp, died=bool(done and not win), won=win,
+                                          lam=self.reward_lambda, win_bonus=self.reward_win_bonus)
+            if misread:
+                self.n_reward_misreads += 1
+                print("\n(HP read jumped too far in one step: player %s -> %s, boss %s -> %s; reward 0 for this step)"
+                      % (prev_php, new_php, prev_bhp, new_bhp))
         # if the game stores negative HP we keep the true overkill damage;
         # if it floors at 0, a fatal hit only shows the HP that was left
         damage = max(0, prev_php - new_php)
         self.state, self.player_hp, self.boss_hp = new_state, new_php, new_bhp
         return StepResult(reward, bool(done), win, prev_state, new_state, prev_php, new_php,
-                          prev_bhp, new_bhp, damage, t1 - t0, t2 - t1, self.boss_max_hp)
+                          prev_bhp, new_bhp, damage, t1 - t0, t2 - t1, self.boss_max_hp,
+                          self.capture_interrupted)
 
     def force_end_episode(self, timeout=40.0):
-        """Used for truncated / glitched episodes: drop the player to 1 HP and
-        wait for the boss to land a hit, so the normal death->reset sequence works."""
+        """Used for truncated / glitched / quit episodes: drop the player to 2 HP and
+        wait for the boss to land a hit, so the normal death->reset sequence works.
+        Not 1 HP: once the player is dead the game shows 1 HP (never 0; every fatal hit in
+        damage_events.csv ends at 1), so death is "HP <= 1" like in lib/env.py, and 1 HP
+        would count as dead right away. Any boss hit (>= ~150 damage) kills at 2 HP."""
         self.Actions.Nothing()
-        self.hp.set_self_hp(1)
+        self.hp.set_self_hp(2)
         t0 = time.time()
         while time.time() - t0 < timeout:
-            if self.hp.get_self_hp() < 1:
-                time.sleep(1.0)
+            if self.hp.get_self_hp() <= 1:
+                self.timing.gsleep(1.0)
                 return True
             time.sleep(0.2)
         raise RuntimeError("force_end_episode: player did not die within %.0fs" % timeout)
@@ -404,12 +540,13 @@ class RunGuard:
     - preflight:      after the first good reset, poll both HP values for `preflight_s`
                       with no keys pressed; they must stay inside (1, max].
     - check_episode(): `max_short_in_row` win/loss episodes in a row shorter than
-                      `short_steps` (death/HP detection broken), or `max_glitches` boss-HP
-                      misreads within the last `glitch_window` episodes -> stop.
+                      `short_steps` (death/HP detection broken), `max_glitches` boss-HP
+                      misreads or `max_capture_lost` screen-capture outages within the
+                      last `glitch_window` episodes -> stop.
     """
 
     def __init__(self, expect_player_hp=0, preflight_s=1.0, max_bad_resets=3, short_steps=20,
-                 max_short_in_row=5, glitch_window=10, max_glitches=3):
+                 max_short_in_row=5, glitch_window=10, max_glitches=3, max_capture_lost=3):
         self.expect_player_hp = expect_player_hp or 0
         self.ref_player = self.expect_player_hp or None
         self.preflight_s = preflight_s
@@ -418,9 +555,23 @@ class RunGuard:
         self.short_steps = short_steps
         self.max_short_in_row = max_short_in_row
         self.max_glitches = max_glitches
+        self.max_capture_lost = max_capture_lost
         self.bad_resets = 0
         self.short_in_row = 0
         self.recent = collections.deque(maxlen=glitch_window)
+
+    def state(self):
+        return dict(ref_player=self.ref_player, bad_resets=self.bad_resets,
+                    short_in_row=self.short_in_row, recent=list(self.recent))
+
+    def load_state(self, st):
+        """Continue the checks of a resumed run. The preflight runs again (the game may
+        have been restarted in between)."""
+        if not self.expect_player_hp:
+            self.ref_player = st["ref_player"]
+        self.bad_resets, self.short_in_row = st["bad_resets"], st["short_in_row"]
+        self.recent.clear()
+        self.recent.extend(st["recent"])
 
     def reset_problem(self, player_hp, boss_hp):
         if not PLAYER_HP_RANGE[0] <= player_hp <= PLAYER_HP_RANGE[1]:
@@ -486,6 +637,10 @@ class RunGuard:
         n_glitch = sum(o == "glitch" for o in self.recent)
         if n_glitch >= self.max_glitches:
             raise RuntimeError("%d of the last %d episodes were glitches (boss HP misread)" % (n_glitch, len(self.recent)))
+        n_lost = sum(o == "capture_lost" for o in self.recent)
+        if n_lost >= self.max_capture_lost:
+            raise RuntimeError("screen capture was lost in %d of the last %d episodes - keep the monitor on "
+                               "and the screen unlocked" % (n_lost, len(self.recent)))
 
 
 def add_guard_args(p):
@@ -499,7 +654,7 @@ def add_guard_args(p):
 EPISODE_FIELDS = (
     ["episode", "global_step", "steps", "outcome", "win", "return",
      "boss_hp_end", "boss_hp_frac_end", "player_hp_end", "player_hp_frac_end",
-     "boss_hp_max", "player_hp_max",
+     "boss_hp_max", "player_hp_max", "boss_start_frac",
      "epsilon", "duration_s", "n_hits", "damage_taken",
      "mean_select_ms", "mean_env_ms", "mean_capture_ms", "mean_train_ms",
      "mean_step_ms", "p95_step_ms", "train_updates", "mean_loss_move", "mean_loss_action"]
@@ -552,6 +707,7 @@ class EpisodeStats:
             player_hp_end=session.player_hp,
             player_hp_frac_end=round(max(session.player_hp, 0) / session.player_max_hp, 5),
             boss_hp_max=session.boss_max_hp, player_hp_max=session.player_max_hp,
+            boss_start_frac=round(getattr(session, "boss_start_frac", 1.0), 5),
             epsilon=round(epsilon, 5), duration_s=round(time.time() - self.t_start, 2),
             n_hits=self.n_hits, damage_taken=self.damage,
             mean_select_ms=round(1000 * self.t["select"] / n, 3),
@@ -644,6 +800,284 @@ def check_pause_or_quit():
     return False
 
 
+def episode_outcome(res, glitch, truncated):
+    if res.interrupted:
+        return "capture_lost"
+    if glitch:
+        return "glitch"
+    return "truncated" if truncated else ("win" if res.win else "loss")
+
+
+# --------------------------------------------------------------------------- machine / env
+def keep_system_awake():
+    """Stop Windows from turning the display off or sleeping while this process runs
+    (either one breaks screen capture). Released automatically when the process exits.
+    Does NOT stop you from locking the screen (Win+L) or switching the monitor off."""
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        return True
+    except Exception:  # not Windows (self-test)
+        return False
+
+
+REQUIRED_ENV = "DQN"
+
+
+def env_info():
+    """Versions that can change results; stored in config.json / EVAL_DONE."""
+    import platform
+    import sys
+    info = dict(python=platform.python_version(), python_exe=sys.executable, torch=str(torch.__version__),  # TorchVersion would break torch.load(weights_only=True)
+                conda_env=os.path.basename(sys.prefix))
+    try:
+        from importlib.metadata import version
+        info["dxcam"] = version("dxcam")
+    except Exception:
+        info["dxcam"] = None
+    return info
+
+
+def set_console_title(text):
+    """Window title of the console (Windows only). Visible from the taskbar while the
+    game is in front, so progress can be checked without switching windows."""
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleTitleW(str(text))
+    except Exception:  # not Windows / no console: display only, ignore
+        pass
+
+
+class Progress:
+    """Training progress for the console (display only: nothing here is logged or affects
+    training). ETA uses the speed over the last `window` steps, which include resets, so it
+    follows the run getting slower/faster as episodes get longer; a gap of more than
+    `pause_gap_s` between two steps (p = pause) restarts the speed estimate."""
+
+    def __init__(self, max_steps, label="", queue_pos="", window=2000, pause_gap_s=60.0,
+                 title_every_s=2.0, clock=time.time, set_title=True):
+        self.max_steps, self.label, self.queue_pos = int(max_steps), label, queue_pos
+        self.window, self.pause_gap_s, self.title_every_s = window, pause_gap_s, title_every_s
+        self.clock, self.set_title = clock, set_title
+        self.hist = collections.deque()
+        self._t_title = None
+
+    def update(self, step, episode=None):
+        now = self.clock()
+        if self.hist and now - self.hist[-1][0] > self.pause_gap_s:
+            self.hist.clear()
+        self.hist.append((now, step))
+        while len(self.hist) > self.window + 1:
+            self.hist.popleft()
+        if self.set_title and (self._t_title is None or now - self._t_title >= self.title_every_s):
+            self._t_title = now
+            set_console_title(self.title(step, episode))
+
+    def steps_per_s(self):
+        if len(self.hist) < 50:  # too few steps for a stable estimate
+            return None
+        (t0, s0), (t1, s1) = self.hist[0], self.hist[-1]
+        return (s1 - s0) / (t1 - t0) if t1 > t0 else None
+
+    def remaining(self, step):
+        return max(0, self.max_steps - step)
+
+    def eta_s(self, step):
+        r = self.steps_per_s()
+        return self.remaining(step) / r if r else None
+
+    @staticmethod
+    def fmt_eta(sec):
+        if sec is None:
+            return "ETA ?"
+        sec = int(sec)
+        return "ETA %dh%02dm" % (sec // 3600, sec // 60 % 60) if sec >= 3600 else "ETA %dm" % (sec // 60)
+
+    def tag(self):
+        return "[%s]" % " ".join(x for x in (self.queue_pos, self.label) if x)
+
+    def prefix(self, step):
+        return "%s %d/%d (%.1f%%) left %d %s" % (
+            self.tag(), step, self.max_steps, 100.0 * min(step, self.max_steps) / self.max_steps,
+            self.remaining(step), self.fmt_eta(self.eta_s(step)))
+
+    def title(self, step, episode=None):
+        t = "%s %.1f%% %s" % (self.tag(), 100.0 * min(step, self.max_steps) / self.max_steps,
+                              self.fmt_eta(self.eta_s(step)))
+        return t + (" - ep %d" % episode if episode is not None else "") + " - train"
+
+
+def fit_console(line):
+    """Cut a \\r status line to the console width: a longer line wraps, and then every
+    refresh prints a new line instead of overwriting the old one."""
+    import shutil
+    width = max(40, shutil.get_terminal_size((120, 30)).columns - 1)
+    return line[:width].ljust(width)
+
+
+def require_dqn_env():
+    """Every run must use the same conda env (torch / dxcam versions). Exit if this is
+    another Python (e.g. Anaconda base) unless DQN_ALLOW_ANY_ENV=1."""
+    import sys
+    env = os.path.basename(sys.prefix)
+    if env.lower() == REQUIRED_ENV.lower() or os.environ.get("DQN_ALLOW_ANY_ENV") == "1":
+        return
+    print("ERROR: this is Python from %s (conda env %r), not the %r env.\n"
+          "Run `conda activate %s` first (or use RUN_paper.bat). "
+          "Set DQN_ALLOW_ANY_ENV=1 to override." % (sys.executable, env, REQUIRED_ENV, REQUIRED_ENV))
+    sys.exit(4)
+
+
+def hard_exit(code):
+    """Exit without the interpreter's normal teardown. On Windows the teardown sometimes
+    crashes after all data is saved (exit 0xC000041D, seen after quitting with q, most likely
+    the `keyboard` hook thread being called back while Python shuts down); the queue would
+    read that as a failed run. Every file is already closed when main() returns."""
+    import sys
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code if isinstance(code, int) else 1)
+
+
 def write_json(path, obj):
     with open(path, "w") as f:
         json.dump(obj, f, indent=2)
+
+# --------------------------------------------------------------------------- resume (train_ablation.py)
+# A training run stopped with q, by a game error or by a crash continues from resume.pt
+# instead of starting over. resume.pt holds everything the run needs to go on as if it had
+# not stopped: nets, target nets, Adam state, the replay buffer with its PER priorities, the
+# RNG states, the RunGuard history and the loop counters. The steps of the episode that was
+# cut off stay in the replay buffer and in the step count (like a truncated episode); its
+# hits are dropped from damage_events.csv, and it gets no row in episodes.csv.
+RESUME_FILE = "resume.pt"
+RESUME_INFO = "resume.json"  # small human-readable summary of resume.pt
+# A run is only resumed if these are unchanged (display, RunGuard and device options may
+# change; so may --max-steps, e.g. to extend a run).
+RESUME_KEYS = ("double", "per", "dueling", "seed", "max_episode_steps", "batch_size", "gamma",
+               "eps_start", "eps_end", "eps_decay", "beta_start", "beta_end", "beta_decay", "tau", "lr",
+               "min_prob", "alpha", "capacity", "train_every", "best_window", "game_speed",
+               "reward", "reward_lambda", "reward_win_bonus", "enrage_start_prob", "enrage_start_frac")
+
+
+def resume_diff(old, cfg):
+    """RESUME_KEYS whose value differs between a saved run config and this one. A key the
+    saved config doesn't have takes its LEGACY_CONFIG value (e.g. reward "orig")."""
+    return [k for k in RESUME_KEYS if old.get(k, LEGACY_CONFIG.get(k)) != cfg.get(k)]
+
+
+def buffer_state(buf):
+    """Replay buffer -> plain dict for torch.save. Each 4-frame state is stored once, as
+    uint8 (a transition's new_state is the same tensor as the next transition's state):
+    ~64 KB per state instead of 2 x 256 KB. Exact, because GetScreen makes the frames with
+    ToTensor (k/255 in float32) and restore_buffer() rebuilds them the same way."""
+    frames, index = [], {}
+
+    def fid(t):
+        k = id(t)
+        if k not in index:
+            index[k] = len(frames)
+            frames.append(torch.round(t.detach().float() * 255).clamp_(0, 255).to(torch.uint8).cpu())
+        return index[k]
+
+    rows = [(fid(e.state), int(e.move), int(e.action), float(e.reward), bool(e.done), fid(e.new_state),
+             float(e.boss), float(e.new_boss), float(e.player), float(e.new_player)) for e in buf.buffer]
+    return dict(frames=torch.stack(frames) if frames else None, rows=rows,
+                prio={h: [float(x) for x in q] for h, q in buf.prio.items()}, max_td=dict(buf.max_td))
+
+
+def restore_buffer(buf, st):
+    buf.buffer.clear()
+    for q in buf.prio.values():
+        q.clear()
+    if st["frames"] is not None:
+        frames = st["frames"].to(buf.device)
+        cache = {}
+
+        def get(i):
+            if i not in cache:
+                cache[i] = frames[i].to(torch.float32).div(255)
+            return cache[i]
+
+        for r in st["rows"]:
+            buf.buffer.append(Experience(get(r[0]), r[1], r[2], r[3], r[4], get(r[5]), r[6], r[7], r[8], r[9]))
+    for h, q in buf.prio.items():
+        q.extend(st["prio"][h])
+    buf.max_td.update(st["max_td"])
+
+
+def rng_state():
+    st = dict(python=random.getstate(), numpy=np.random.get_state(), torch=torch.get_rng_state())
+    if torch.cuda.is_available():
+        st["cuda"] = torch.cuda.get_rng_state_all()
+    return st
+
+
+def set_rng_state(st):
+    random.setstate(st["python"])
+    np.random.set_state(st["numpy"])
+    torch.set_rng_state(st["torch"])
+    if st.get("cuda") is not None and torch.cuda.is_available() and len(st["cuda"]) == torch.cuda.device_count():
+        torch.cuda.set_rng_state_all(st["cuda"])
+
+
+def save_resume(run_dir, learner, buffer, guard, loop):
+    """Write resume.pt atomically (a crash while writing keeps the previous one), then
+    resume.json. Returns the seconds it took (~1 GB with a full 10k buffer)."""
+    t0 = time.time()
+    path = os.path.join(run_dir, RESUME_FILE)
+    torch.save(dict(version=1, learner=learner.full_state(), buffer=buffer_state(buffer),
+                    guard=guard.state(), rng=rng_state(), loop=loop), path + ".tmp")
+    os.replace(path + ".tmp", path)
+    write_json(os.path.join(run_dir, RESUME_INFO), dict(
+        episode=loop["episode"], global_step=loop["global_step"], replay_buffer=len(buffer),
+        stop_reason=loop.get("stop_reason"), saved=time.strftime("%Y-%m-%d %H:%M:%S")))
+    return time.time() - t0
+
+
+def load_resume(run_dir):
+    # weights_only=False: the file also holds the Python/NumPy RNG states (our own file)
+    return torch.load(os.path.join(run_dir, RESUME_FILE), map_location="cpu", weights_only=False)
+
+
+def trim_episode_logs(run_dir, n_episodes, names=("episodes.csv", "damage_events.csv")):
+    """Drop the rows of episodes >= n_episodes: the episode cut off by q, or episodes logged
+    after the last resume.pt if the process was killed. Their hit frames are moved to
+    damage_frames/_unfinished_episodes/ (a new episode reuses the same frame names).
+    Returns the number of rows dropped."""
+    def keep(row):
+        try:
+            return int(row["episode"]) < n_episodes
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    dropped = 0
+    frame_dir = os.path.join(run_dir, "damage_frames")
+    stamp = time.strftime("%Y%m%d-%H%M%S_")
+    for name in names:
+        path = os.path.join(run_dir, name)
+        if not os.path.exists(path):
+            continue
+        with open(path, newline="") as f:
+            reader = csv.DictReader(f)
+            fields, rows = reader.fieldnames, list(reader)
+        kept = [r for r in rows if keep(r)]
+        if len(kept) == len(rows):
+            continue
+        for r in rows:
+            src = os.path.join(frame_dir, r.get("frames") or "")
+            if not keep(r) and r.get("frames") and os.path.isfile(src):
+                dest = os.path.join(frame_dir, "_unfinished_episodes")
+                os.makedirs(dest, exist_ok=True)
+                target, k = os.path.join(dest, stamp + r["frames"]), 1
+                while os.path.exists(target):  # never overwrite frames moved here earlier
+                    target, k = os.path.join(dest, "%s%d_%s" % (stamp, k, r["frames"])), k + 1
+                os.replace(src, target)
+        with open(path + ".tmp", "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(kept)
+        os.replace(path + ".tmp", path)
+        dropped += len(rows) - len(kept)
+    return dropped
