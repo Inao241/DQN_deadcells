@@ -1,13 +1,15 @@
 @echo off
-rem All training for the paper (2026-11-02), in order:
-rem   [1/3] random baseline, 20 episodes (runs_tune\random_3x\seed0)
-rem   [2/3] auto_tune.py: double_per_dueling seeds 1-3 from tune_plan.json (runs_tune\), ~14 h
-rem   [3/3] run_experiments.py: double_per, dqn, double x seeds 0-3 (runs_paper\), ~56 h
+rem All training for the paper (2026-11-02; [4/4] added 2026-11-06), in order:
+rem   [1/4] random baseline, 20 episodes (runs_tune\random_3x\seed0)
+rem   [2/4] auto_tune.py: double_per_dueling seeds 1-3 from tune_plan.json (runs_tune\), ~14 h
+rem   [3/4] run_experiments.py: double_per, dqn, double x seeds 0-3 (runs_paper\), ~56 h
+rem   [4/4] RUN_baselines.bat: random, dqn, rainbow (= paper agent), btr, ppo x seeds 0-2,
+rem         seed-major (runs_baselines\), ~6 h per run
 rem Re-run the same file after q / a crash: finished parts are skipped, unfinished ones continue.
 rem Before leaving it overnight:
 rem   - keep the monitor ON and the screen UNLOCKED (dim the monitor if you need it dark)
 rem   - Dead Cells running, in the game at the start of the boss fight path, input method English
-rem Logs: runs_tune\auto_log.txt, runs_paper\queue_log.txt. Status of [2/3]: runs_tune\AUTO_STATUS.json
+rem Logs: runs_tune\auto_log.txt, runs_paper\queue_log.txt. Status of [2/4]: runs_tune\AUTO_STATUS.json
 rem Check a run while it trains (another window): python check_progress.py runs_paper\double_per\seed0
 rem
 rem Step 3 order: within each seed the configs run in ABL_CONFIGS order (seed-major: all configs
@@ -31,7 +33,7 @@ if errorlevel 1 (
 set KMP_DUPLICATE_LIB_OK=TRUE
 python -c "import sys; print('python:', sys.executable)"
 
-echo [1/3] random baseline
+echo [1/4] random baseline
 if exist "%RANDOM_DIR%\EVAL_DONE" goto baseline_done
 python evaluate.py --random --run-dir %RANDOM_DIR% --episodes 20 --seed 0 --game-speed %GAME_SPEED% --expect-player-hp %PLAYER_HP%
 if exist "%RANDOM_DIR%\EVAL_DONE" goto baseline_done
@@ -42,24 +44,35 @@ exit /b 1
 :baseline_done
 
 echo.
-echo [2/3] double_per_dueling seeds from tune_plan.json
+echo [2/4] double_per_dueling seeds from tune_plan.json
 python auto_tune.py
 rem Not "if errorlevel 1": a crash code such as 0xC000041D is negative and would pass it
 if not "%ERRORLEVEL%"=="0" goto tune_failed
 
 echo.
-echo [3/3] ablation queue at %GAME_SPEED%x, %MAX_STEPS% steps (skips what is already done)
+echo [3/4] ablation queue at %GAME_SPEED%x, %MAX_STEPS% steps (skips what is already done)
 python run_experiments.py --runs-root runs_paper --game-speed %GAME_SPEED% --configs %ABL_CONFIGS% --random-baseline 0 --max-steps %MAX_STEPS% --seeds %ABL_SEEDS% --expect-player-hp %PLAYER_HP% "--extra=%PAPER_ARGS%"
 if not "%ERRORLEVEL%"=="0" goto queue_failed
 
 echo.
-echo ==== all done: runs_tune\auto_log.txt, runs_paper\queue_log.txt ====
+echo [4/4] baselines (skips what is already done)
+call RUN_baselines.bat nopause
+if not "%ERRORLEVEL%"=="0" goto baselines_failed
+
+echo.
+echo ==== all done: runs_tune\auto_log.txt, runs_paper\queue_log.txt, runs_baselines\queue_log.txt ====
 pause
 exit /b 0
 
 :tune_failed
 echo.
 echo ==== auto_tune stopped (exit code %ERRORLEVEL%; 2 = q, 3 = game / RunGuard error, 4 = no candidate left, 5 = plan says stop), ablation queue NOT started. Fix it and run this file again ====
+pause
+exit /b 1
+
+:baselines_failed
+echo.
+echo ==== baseline queue stopped. Fix the game and run this file again ====
 pause
 exit /b 1
 
