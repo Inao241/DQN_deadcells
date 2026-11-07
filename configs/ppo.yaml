@@ -1,0 +1,20 @@
+# SB3 PPO, rl-baselines3-zoo hyperparams/ppo.yml "atari" entry, not tuned. n_envs = 1.
+# Unlisted keys = SB3 2.7.1 defaults (gamma 0.99, gae_lambda 0.95, max_grad_norm 0.5, ...).
+# The values SB3 really used are written to <run>/ppo_effective_hparams.json.
+algo: ppo
+ppo:
+  n_steps: 128
+  n_epochs: 4
+  batch_size: 256             # > rollout of 128 with 1 env: SB3 then uses one 128-sample minibatch
+  learning_rate: lin_2.5e-4
+  clip_range: lin_0.1
+  vf_coef: 0.5
+  ent_coef: 0.01
+  gamma: 0.99
+  gae_lambda: 0.95
+  max_grad_norm: 0.5
+policy_kwargs:                # = CnnPolicy's network (NatureCNN 512 + linear heads)
+  cnn_output_dim: 512
+  pi: []
+  vf: []
+  share_features_extractor: true
