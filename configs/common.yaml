@@ -1,0 +1,21 @@
+# Shared by EVERY algorithm (train.py refuses an algo config that sets any of these keys).
+# Values = the paper's setting (runs_tune/double_per_dueling_3x_enr50_lam025_win50_buf30k_te2).
+budget: 150000            # training env steps (agent decisions), same for every algorithm
+env:
+  game_speed: 3.0
+  reward: race
+  reward_lambda: 0.25
+  reward_win_bonus: 50.0
+  enrage_start_prob: 0.5  # training episodes only; eval is always a full fight
+  enrage_start_frac: 0.31
+  max_episode_steps: 5000
+  expect_player_hp: 15482
+  preflight_s: 1.0
+  max_glitches: 3
+eval:
+  every: 15000            # [N] training env steps between eval points (checked at episode ends)
+  episodes: 5             # [K] greedy episodes per eval point
+  at_start: true          # eval point 0 (untrained policy)
+  final_episodes: 20      # at the end of the budget (= evaluate.py's 20-episode eval)
+  max_invalid_retries: 10
+resume_every_episodes: 20 # resume.pt save period (q / game errors always save)

@@ -13,3 +13,9 @@ dxcam
 keyboard
 # train.py / run.py import TensorBoard directly; train_ablation.py works without it
 tensorboard
+# baselines (train.py --algo ..., plot_results.py, tests/): tested with SB3 2.7.1 / gymnasium 1.1.1
+stable-baselines3==2.7.1
+gymnasium==1.1.1
+pyyaml
+scipy
+pytest

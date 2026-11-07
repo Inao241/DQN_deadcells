@@ -1,0 +1,2 @@
+# Uniform random policy over the 15 joint (move, action) choices. No parameters.
+algo: random
