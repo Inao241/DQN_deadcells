@@ -9,3 +9,7 @@ runs/**/tb/
 checkpoints/buffer.pickle
 test_logs/
 health_address/
+runs_baselines/**/*.pt
+runs_baselines/**/*.zip
+runs_baselines/**/tb/
+runs_baselines/**/tb_sb3/
