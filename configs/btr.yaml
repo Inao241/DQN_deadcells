@@ -1,0 +1,40 @@
+# Beyond The Rainbow (Clark et al., ICML 2025), values from github.com/VIPTankz/BTR main.py /
+# Agent.py defaults (= paper Table D6), with the repo's own non-vectorised preset
+# (main.py: `if not vector: lr = 5e-5; envs = 4; bs = 16; rr = 1`).
+# Schedules in frames/steps are given as the same fraction of the budget as in BTR
+# (200M frames = 50M agent steps). See BASELINES.md for every difference.
+algo: btr
+# network (ImpalaCNNLargeIQN)
+model_size: 2
+spectral: true
+noisy: true
+maxpool_size: 6
+num_tau: 8
+n_cos: 64
+linear_size: 512
+dueling: true
+# learning
+lr: 5.0e-5                    # vector=0 preset (vectorised default 1e-4)
+batch_size: 16                # vector=0 preset (vectorised default 256)
+adam_eps_times_batch: 0.005   # Adam eps = 0.005 / batch_size
+gamma: 0.997
+n_step: 3
+grad_clip: 10
+replay_period: 4              # learn() once per 4 env steps (vector=0: one call per step of 4 envs)
+replay_ratio: 1               # gradient steps per learn() call
+target_replace_grad_steps: 500
+munch_tau: 0.03
+munch_alpha: 0.9
+munch_lo: -1.0
+# replay
+replay_capacity: 30000        # BTR 2^20; capped to the paper agent's 30000
+per: true
+per_alpha: 0.2
+per_is_exponent: 0.2          # BTR PER.sample uses alpha (not beta) as the IS exponent
+min_sampling_frac: 0.004      # 200k / 50M agent steps
+# exploration (epsilon on top of noisy nets for the first half of training)
+eps_start: 1.0
+eps_final: 0.01
+eps_steps_frac: 0.04          # 2M / 50M agent steps (BTR's update_eps rule)
+eps_disable: true
+eps_disable_frac: 0.5         # BTR: epsilon off after total_frames / 2
