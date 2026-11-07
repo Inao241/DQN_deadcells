@@ -30,6 +30,32 @@ def _obs_batch(obs, device):
     return (_t(obs["frames"], device).unsqueeze(0), _t(obs["hp"], device, torch.float32).unsqueeze(0))
 
 
+def fake_batch(batch):
+    """A replay-sample-shaped batch of zeros (for warmup only)."""
+    z = np.zeros
+    return dict(idx=z(batch, dtype=np.int64), frames=z((batch, 4, 128, 128), np.uint8), hp=z((batch, 2), np.float32),
+                action=z(batch, dtype=np.int64), reward=z(batch, np.float32), next_frames=z((batch, 4, 128, 128), np.uint8),
+                next_hp=z((batch, 2), np.float32), done=z(batch, dtype=bool), discount=np.full(batch, 0.99, np.float32),
+                weights=np.ones(batch, np.float32))
+
+
+def dry_run(modules, fn, n=3):
+    """Run fn() n times (real action selection + gradient steps on dummy data), then put
+    every module / optimizer and all RNGs back exactly as they were. Every agent does this
+    once before the game starts (train.py calls agent.warmup()), so CUDA / cuDNN / optimizer
+    initialisation is not a latency spike in the first episodes."""
+    import ablation_common as C
+    snap = {k: copy.deepcopy(m.state_dict()) for k, m in modules.items()}
+    rng = C.rng_state()
+    for _ in range(n):
+        fn()
+    for k, m in modules.items():
+        m.load_state_dict(snap[k])
+    C.set_rng_state(rng)
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 def frac_of_budget(cfg, key, budget):
     """Schedules given as "<key>_frac" are a fraction of the env-step budget."""
     if key + "_frac" in cfg:
@@ -57,6 +83,9 @@ class RandomAgent:
 
     def update(self, step):
         return None
+
+    def warmup(self):
+        pass
 
     def state_dict(self):
         return dict(rng=self.rng.bit_generator.state)
@@ -95,6 +124,15 @@ class DQNAgent:
         self.eps_steps = max(1, frac_of_budget(cfg, "eps_decay_steps", budget))
         self.updates = 0
 
+    def warmup(self):
+        obs = fake_batch(1)
+        o = dict(frames=obs["frames"][0], hp=obs["hp"][0])
+
+        def fn():
+            self.greedy(o, None)
+            self._learn_on(fake_batch(self.cfg["batch_size"]))
+        dry_run(dict(q=self.q, tgt=self.tgt, opt=self.opt), fn)
+
     def epsilon(self, step):
         c = self.cfg
         return max(c["eps_final"], c["eps_start"] + (c["eps_final"] - c["eps_start"]) * step / self.eps_steps)
@@ -120,13 +158,15 @@ class DQNAgent:
             self.tgt.load_state_dict(self.q.state_dict())
         if step < self.learning_starts or step % c["train_freq"] != 0 or self.buf.n_sampleable() < c["batch_size"]:
             return None
-        b = self.buf.sample(c["batch_size"])
+        self.updates += 1
+        return self._learn_on(self.buf.sample(c["batch_size"]))
+
+    def _learn_on(self, b):
         loss, _ = dqn_loss(self.q, self.tgt, b, self.device)
         self.opt.zero_grad()
         loss.backward()
         self.opt.step()
-        self.updates += 1
-        return dict(loss=float(loss))
+        return dict(loss=loss.item())
 
     def state_dict(self):
         return dict(q=self.q.state_dict(), tgt=self.tgt.state_dict(), opt=self.opt.state_dict(),
@@ -153,6 +193,21 @@ class PaperAgent:
         self.cfg = dict(cfg)
         self.learner = C.Learner(self.cfg, device)
         self.buf = C.ReplayBuffer(cfg["capacity"], bool(cfg["per"]), cfg["alpha"], cfg["min_prob"], device)
+
+    def warmup(self):
+        L, d = self.learner, self.learner.device
+        tmp = C.ReplayBuffer(self.cfg["batch_size"], bool(self.cfg["per"]), self.cfg["alpha"], self.cfg["min_prob"], d)
+        st = torch.zeros(4, 128, 128, device=d)
+        for _ in range(self.cfg["batch_size"]):
+            tmp.append(C.Experience(st, 0, 0, 0.0, False, st, 1.0, 1.0, 1.0, 1.0))
+        updates = L.updates
+
+        def fn():
+            L.act(st, 1.0, 1.0)
+            L.optimize(tmp, 0.4)
+        dry_run(dict(action_net=L.action_net, action_tgt=L.action_tgt, move_net=L.move_net, move_tgt=L.move_tgt,
+                     action_opt=L.action_opt, move_opt=L.move_opt), fn)
+        L.updates = updates
 
     def greedy(self, obs, info):
         m, a = self.learner.act(info["state"], info["boss_frac"], info["player_frac"])
@@ -245,6 +300,16 @@ class BTRAgent:
         self.noisy = noisy_modules(self.net)
         self.noisy_tgt = noisy_modules(self.tgt)
 
+    def warmup(self):
+        obs = fake_batch(1)
+        o = dict(frames=obs["frames"][0], hp=obs["hp"][0])
+
+        def fn():
+            self.act(o, None, 0)
+            self.greedy(o, None)
+            self._learn_on(fake_batch(self.cfg["batch_size"]), update_prios=False)
+        dry_run(dict(net=self.net, tgt=self.tgt, opt=self.opt), fn)
+
     def _reset_noise(self, mods):
         for m in mods:
             m.reset_noise()
@@ -294,7 +359,12 @@ class BTRAgent:
             self._reset_noise(self.noisy_tgt)
         if self.grad_steps % c["target_replace_grad_steps"] == 0:
             self.tgt.load_state_dict(self.net.state_dict())
-        b = self.buf.sample(c["batch_size"])
+        out = self._learn_on(self.buf.sample(c["batch_size"]))
+        self.grad_steps += 1
+        return out
+
+    def _learn_on(self, b, update_prios=True):
+        c = self.cfg
         d = self.device
         s, hp = _t(b["frames"], d), _t(b["hp"], d)
         s2, hp2 = _t(b["next_frames"], d), _t(b["next_hp"], d)
@@ -313,13 +383,13 @@ class BTRAgent:
         if c["per"]:
             loss = loss * w.unsqueeze(1)
         loss = loss.mean()
-        self.buf.update_priorities(b["idx"], prios.cpu().numpy())
+        if update_prios:
+            self.buf.update_priorities(b["idx"], prios.cpu().numpy())
         self.opt.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(self.net.parameters(), c["grad_clip"])
         self.opt.step()
-        self.grad_steps += 1
-        return dict(loss=float(loss))
+        return dict(loss=loss.item())
 
     def state_dict(self):
         return dict(net=self.net.state_dict(), tgt=self.tgt.state_dict(), opt=self.opt.state_dict(),

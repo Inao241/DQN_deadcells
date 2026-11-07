@@ -1,0 +1,21 @@
+# The paper's agent (ablation_common.Learner), unchanged: Double DQN + PER + Dueling with the
+# factored move/action heads. NOT full Rainbow (no distributional RL, noisy nets or n-step).
+# = train_ablation.py defaults + the paper's --capacity 30000 --train-every 2.
+algo: rainbow
+double: 1
+per: 1
+dueling: 1
+batch_size: 64
+gamma: 0.99
+eps_start: 0.9
+eps_end: 0.02
+eps_decay: 10000
+beta_start: 0.4
+beta_end: 1.0
+beta_decay: 10000
+tau: 0.001
+lr: 1.0e-4
+min_prob: 0.01
+alpha: 0.6
+capacity: 30000
+train_every: 2

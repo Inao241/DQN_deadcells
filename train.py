@@ -202,6 +202,7 @@ def main(argv=None):
                 env.load_state_dict(ck["env"])
                 C.set_rng_state(ck["rng"])
                 print("resumed at step %d, episode %d" % (env.train_steps, env.train_episodes))
+            agent.warmup()
             env.set_eval_policy(agent.greedy)
             run_off_policy(env, agent, budget, resume_every,
                            lambda: save_resume(run_dir, cfg_key, env, agent.state_dict()))
