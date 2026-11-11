@@ -13,3 +13,4 @@ runs_baselines/**/*.pt
 runs_baselines/**/*.zip
 runs_baselines/**/tb/
 runs_baselines/**/tb_sb3/
+.venv/

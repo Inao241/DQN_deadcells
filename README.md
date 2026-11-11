@@ -9,7 +9,7 @@ https://github.com/user-attachments/assets/b4ff9013-e671-46fb-b28b-3aae9bbb224a
 # Environment
 - windows11
 - Python 3.9.21
-- python library: see requirements.txt (Anaconda env "DQN": double-click SETUP_env.bat)
+- python library: see requirements.txt (double-click SETUP_env.bat: makes a Python venv .venv, no Anaconda needed; RUN_*.bat fall back to the Anaconda env "DQN" if there is no .venv)
 - Dead Cells
 - CUDA and cudnn for pytorch
 - Cheat Engine for 2x game speed

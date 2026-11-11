@@ -9,13 +9,12 @@ set BASE_ALGOS=random dqn rainbow btr ppo
 set BASE_SEEDS=0 1 2
 
 cd /d "%~dp0"
-call "%USERPROFILE%\anaconda3\Scripts\activate.bat" DQN
+call "%~dp0activate_env.bat"
 if errorlevel 1 (
-  echo could not activate the conda env DQN
+  echo could not activate the Python env - run SETUP_env.bat first
   pause
   exit /b 1
 )
-set KMP_DUPLICATE_LIB_OK=TRUE
 python run_baselines.py --algos %BASE_ALGOS% --seeds %BASE_SEEDS% --plan
 python run_baselines.py --algos %BASE_ALGOS% --seeds %BASE_SEEDS%
 if not "%ERRORLEVEL%"=="0" goto failed

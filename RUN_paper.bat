@@ -24,13 +24,12 @@ set PAPER_ARGS=--keep-resume --enrage-start-prob 0.5 --enrage-start-frac 0.31 --
 set RANDOM_DIR=runs_tune\random_3x\seed0
 
 cd /d "%~dp0"
-call "%USERPROFILE%\anaconda3\Scripts\activate.bat" DQN
+call "%~dp0activate_env.bat"
 if errorlevel 1 (
-  echo could not activate the conda env DQN
+  echo could not activate the Python env - run SETUP_env.bat first
   pause
   exit /b 1
 )
-set KMP_DUPLICATE_LIB_OK=TRUE
 python -c "import sys; print('python:', sys.executable)"
 
 echo [1/4] random baseline

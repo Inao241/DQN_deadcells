@@ -1,4 +1,4 @@
-# Windows only (pywin32 / dxcam / keyboard). Tested target: Python 3.11, Anaconda env "DQN".
+# Windows only (pywin32 / dxcam / keyboard). Tested target: Python 3.11 venv (.venv, see SETUP_env.bat).
 # PyTorch must be a CUDA 12.8 build for RTX 50-series (Blackwell) GPUs.
 # Easiest setup: double-click SETUP_env.bat
 --extra-index-url https://download.pytorch.org/whl/cu128
@@ -9,7 +9,8 @@ opencv-python
 matplotlib
 pywin32
 pygetwindow
-dxcam
+# GetScreen.py relies on dxcam 0.0.5 internals (camera reset after a lost capture); 0.3 is untested
+dxcam==0.0.5
 keyboard
 # train.py / run.py import TensorBoard directly; train_ablation.py works without it
 tensorboard
