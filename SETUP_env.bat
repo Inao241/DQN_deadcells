@@ -76,6 +76,26 @@ echo torch build: %TORCH_CUDA% >> "%LOG%"
 set "TORCH_PKGS=torch==2.8.0+%TORCH_CUDA% torchvision==0.23.0+%TORCH_CUDA%"
 if "%MIRROR%"=="official" goto torchofficial
 "%VPY%" -m pip install --upgrade pip %ALI_PIP% >> "%LOG%" 2>&1
+rem The mirror limits each connection, so the two wheels are fetched over 8 connections by
+rem fast_download.py (checked: size, zip CRCs, sha256 from download.pytorch.org if reachable) into
+rem %TEMP%\dqn_wheels and installed from there. If that fails, pip downloads them itself.
+"%VPY%" -c "import sys; print(f'cp{sys.version_info[0]}{sys.version_info[1]}')" > "%TEMP%\dqn_cptag.txt" 2>> "%LOG%"
+set /p CPTAG=<"%TEMP%\dqn_cptag.txt"
+set "WHL_DIR=%TEMP%\dqn_wheels"
+set "TORCH_WHL=torch-2.8.0+%TORCH_CUDA%-%CPTAG%-%CPTAG%-win_amd64.whl"
+set "TV_WHL=torchvision-0.23.0+%TORCH_CUDA%-%CPTAG%-%CPTAG%-win_amd64.whl"
+"%VPY%" fast_download.py %ALI%/pytorch-wheels/%TORCH_CUDA%/%TORCH_WHL% "%WHL_DIR%\%TORCH_WHL%" --sha256-index https://download.pytorch.org/whl/%TORCH_CUDA%/torch/ --log "%LOG%"
+if errorlevel 1 goto torchpip
+"%VPY%" fast_download.py %ALI%/pytorch-wheels/%TORCH_CUDA%/%TV_WHL% "%WHL_DIR%\%TV_WHL%" --sha256-index https://download.pytorch.org/whl/%TORCH_CUDA%/torchvision/ --log "%LOG%"
+if errorlevel 1 goto torchpip
+echo       installing the downloaded wheels ...
+"%VPY%" -m pip install "%WHL_DIR%\%TORCH_WHL%" "%WHL_DIR%\%TV_WHL%" %ALI_PIP% --progress-bar on --log "%LOG%"
+if errorlevel 1 goto torchpip
+rmdir /s /q "%WHL_DIR%"
+goto reqs
+:torchpip
+echo       multi-connection download failed - letting pip download from the mirror ...
+echo ==== fast_download failed, pip from the mirror ==== >> "%LOG%"
 "%VPY%" -m pip install %TORCH_PKGS% %ALI_PIP% -f %ALI%/pytorch-wheels/%TORCH_CUDA%/ --progress-bar on --log "%LOG%"
 if not errorlevel 1 goto reqs
 echo       the Aliyun mirror failed - trying download.pytorch.org ...
