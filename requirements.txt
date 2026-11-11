@@ -1,5 +1,5 @@
 # Windows only (pywin32 / dxcam / keyboard). Tested target: Python 3.11 venv (.venv, see SETUP_env.bat).
-# PyTorch must be a CUDA 12.8 build for RTX 50-series (Blackwell) GPUs.
+# PyTorch: SETUP_env.bat installs torch 2.8.0, cu128 build if the driver supports CUDA 12.8+ (RTX 50-series needs it), else cu126.
 # Easiest setup: double-click SETUP_env.bat
 --extra-index-url https://download.pytorch.org/whl/cu128
 torch>=2.7
