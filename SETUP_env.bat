@@ -30,12 +30,12 @@ if defined BASEPY goto makevenv
 if "%MIRROR%"=="official" goto pywinget
 echo       none found - installing Python 3.11.9 from the Aliyun mirror ...
 set "PYEXE=%TEMP%\dqn-python-3.11.9-amd64.exe"
-curl.exe -L --fail --retry 3 -o "%PYEXE%" %ALI%/python-release/windows/python-3.11.9-amd64.exe >> "%LOG%" 2>&1
+curl.exe -L --fail --retry 3 --progress-bar -o "%PYEXE%" %ALI%/python-release/windows/python-3.11.9-amd64.exe
 if errorlevel 1 goto pywinget
 rem only run it if it carries a valid Python Software Foundation signature
 powershell -NoProfile -Command "$s = Get-AuthenticodeSignature '%PYEXE%'; $s.Status, $s.SignerCertificate.Subject; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -like '*Python Software Foundation*') { exit 0 } else { exit 1 }" >> "%LOG%" 2>&1
 if errorlevel 1 goto pywinget
-"%PYEXE%" /quiet InstallAllUsers=0 PrependPath=0 Include_launcher=0 Include_test=0 >> "%LOG%" 2>&1
+"%PYEXE%" /passive InstallAllUsers=0 PrependPath=0 Include_launcher=0 Include_test=0 >> "%LOG%" 2>&1
 call :trypy "%PY311%"
 if defined BASEPY goto makevenv
 :pywinget
@@ -57,6 +57,7 @@ echo [2/4] -
 :install
 "%VPY%" -c "import sys; print('env:', sys.executable, sys.version)" >> "%LOG%" 2>&1
 if errorlevel 1 goto fail
+rem Download progress shows in this window; pip also writes its log to %LOG% (--log).
 rem PyTorch build: cu128 if the NVIDIA driver supports CUDA 12.8+ (driver 570+; needed for RTX
 rem 50-series), else cu126 (e.g. RTX 20/30/40 on an older driver). Override: set DQN_TORCH_CUDA=cu126
 rem or cu128. Detection: nvidia-smi's driver version (its "CUDA Version" line is "CUDA UMD Version"
@@ -75,24 +76,24 @@ echo torch build: %TORCH_CUDA% >> "%LOG%"
 set "TORCH_PKGS=torch==2.8.0+%TORCH_CUDA% torchvision==0.23.0+%TORCH_CUDA%"
 if "%MIRROR%"=="official" goto torchofficial
 "%VPY%" -m pip install --upgrade pip %ALI_PIP% >> "%LOG%" 2>&1
-"%VPY%" -m pip install %TORCH_PKGS% %ALI_PIP% -f %ALI%/pytorch-wheels/%TORCH_CUDA%/ >> "%LOG%" 2>&1
+"%VPY%" -m pip install %TORCH_PKGS% %ALI_PIP% -f %ALI%/pytorch-wheels/%TORCH_CUDA%/ --progress-bar on --log "%LOG%"
 if not errorlevel 1 goto reqs
 echo       the Aliyun mirror failed - trying download.pytorch.org ...
 echo ==== torch from the mirror failed, retrying official ==== >> "%LOG%"
 :torchofficial
 "%VPY%" -m pip install --upgrade pip >> "%LOG%" 2>&1
-"%VPY%" -m pip install %TORCH_PKGS% --index-url https://download.pytorch.org/whl/%TORCH_CUDA% --extra-index-url https://pypi.org/simple >> "%LOG%" 2>&1
+"%VPY%" -m pip install %TORCH_PKGS% --index-url https://download.pytorch.org/whl/%TORCH_CUDA% --extra-index-url https://pypi.org/simple --progress-bar on --log "%LOG%"
 if errorlevel 1 goto fail
 
 :reqs
 echo [4/4] Installing the rest of requirements.txt ...
 if "%MIRROR%"=="official" goto reqsofficial
-"%VPY%" -m pip install -r requirements.txt %ALI_PIP% >> "%LOG%" 2>&1
+"%VPY%" -m pip install -r requirements.txt %ALI_PIP% --progress-bar on --log "%LOG%"
 if not errorlevel 1 goto done
 echo       the Aliyun mirror failed - trying pypi.org ...
 echo ==== requirements from the mirror failed, retrying official ==== >> "%LOG%"
 :reqsofficial
-"%VPY%" -m pip install -r requirements.txt >> "%LOG%" 2>&1
+"%VPY%" -m pip install -r requirements.txt --progress-bar on --log "%LOG%"
 if errorlevel 1 goto fail
 
 :done
