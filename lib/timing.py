@@ -22,9 +22,11 @@ SPEED = None
 # 2026-11-01): the screen is back 4.72-4.94 s after death and keys work from then on; the boss HP can
 # be read ~2.9 s after the 2nd R, but a walk started right then is cut short (+0.5 s keeps the same
 # start position). 16.2 s -> 11.9 s. Other speeds were not measured and keep the old waits.
+# FAST_LOAD_TIMEOUT_S 8 -> 10 s (2026-11-09): a load in the dqn seed2 baseline took longer than 8 s,
+# so all 3 recoveries timed out and the run quit.
 DEATH_WAIT_S, LOAD_WAIT_S = 8.0, 5.0
 FAST_RESET_SPEED = 3.0
-FAST_DEATH_WAIT_S, FAST_LOAD_TIMEOUT_S, FAST_LOAD_MARGIN_S = 5.3, 8.0, 0.5
+FAST_DEATH_WAIT_S, FAST_LOAD_TIMEOUT_S, FAST_LOAD_MARGIN_S = 5.3, 10.0, 0.5
 DOOR_STEP_G = 0.3  # game time; recovery: a step right between R retries, in case all keys were lost
 
 
