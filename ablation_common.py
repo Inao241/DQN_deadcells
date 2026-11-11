@@ -917,15 +917,18 @@ def fit_console(line):
 
 
 def require_dqn_env():
-    """Every run must use the same conda env (torch / dxcam versions). Exit if this is
-    another Python (e.g. Anaconda base) unless DQN_ALLOW_ANY_ENV=1."""
+    """Every run must use the project's env (torch / dxcam versions): the .venv next to this
+    file (made by SETUP_env.bat) or the conda env DQN (older setups). Exit if this is another
+    Python (e.g. Anaconda base) unless DQN_ALLOW_ANY_ENV=1."""
     import sys
     env = os.path.basename(sys.prefix)
-    if env.lower() == REQUIRED_ENV.lower() or os.environ.get("DQN_ALLOW_ANY_ENV") == "1":
+    venv = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".venv")
+    if (env.lower() == REQUIRED_ENV.lower() or os.path.normcase(os.path.abspath(sys.prefix)) == os.path.normcase(venv)
+            or os.environ.get("DQN_ALLOW_ANY_ENV") == "1"):
         return
-    print("ERROR: this is Python from %s (conda env %r), not the %r env.\n"
-          "Run `conda activate %s` first (or use RUN_paper.bat). "
-          "Set DQN_ALLOW_ANY_ENV=1 to override." % (sys.executable, env, REQUIRED_ENV, REQUIRED_ENV))
+    print("ERROR: this is Python from %s (env %r), not this project's .venv or the conda env %r.\n"
+          "Use the RUN_*.bat files (they activate it; SETUP_env.bat makes .venv). "
+          "Set DQN_ALLOW_ANY_ENV=1 to override." % (sys.executable, env, REQUIRED_ENV))
     sys.exit(4)
 
 
