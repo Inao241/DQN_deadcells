@@ -1,7 +1,6 @@
 # Windows only (pywin32 / dxcam / keyboard). Tested target: Python 3.11 venv (.venv, see SETUP_env.bat).
-# PyTorch: SETUP_env.bat installs torch 2.8.0, cu128 build if the driver supports CUDA 12.8+ (RTX 50-series needs it), else cu126.
+# PyTorch: SETUP_env.bat installs torch 2.8.0 (cu128 build if the driver supports CUDA 12.8+, else cu126) before this file.
 # Easiest setup: double-click SETUP_env.bat
---extra-index-url https://download.pytorch.org/whl/cu128
 torch>=2.7
 torchvision
 numpy
