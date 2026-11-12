@@ -204,8 +204,14 @@ def main(argv=None):
                 print("resumed at step %d, episode %d" % (env.train_steps, env.train_episodes))
             agent.warmup()
             env.set_eval_policy(agent.greedy)
-            run_off_policy(env, agent, budget, resume_every,
-                           lambda: save_resume(run_dir, cfg_key, env, agent.state_dict()))
+            if args.algo == "random":
+                # A uniform random policy does not learn: training steps would change nothing and
+                # every eval point is the same policy. Only the final eval is played (same episode
+                # count, logged at eval point = budget) so the final table compares like with like.
+                print("random: no training (nothing to learn), final eval only")
+            else:
+                run_off_policy(env, agent, budget, resume_every,
+                               lambda: save_resume(run_dir, cfg_key, env, agent.state_dict()))
         stop_reason = "budget"
         env.run_eval(int(common["eval"]["final_episodes"]), budget)
     except UserQuit:
@@ -224,7 +230,11 @@ def main(argv=None):
     if stop_reason != "budget" and env.train_steps < budget:
         print("\nstopping (%s): ending the episode and saving resume.pt ..." % stop_reason)
         env.force_end_open_episode()
-        if agent is not None:
+        if agent is not None and args.algo == "random":
+            # nothing worth resuming (no training): the next start moves this folder aside and
+            # plays the whole eval again, so no half eval is mixed into the final one
+            print("random: no resume.pt, the eval starts over next time")
+        elif agent is not None:
             agent.cut(env._obs(), None)
             save_resume(run_dir, cfg_key, env, agent.state_dict())
         # PPO saved itself (save_ppo) on UserQuit; on a game error the last periodic state is lost

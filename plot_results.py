@@ -97,14 +97,21 @@ def plot(cur, key, ylabel, path_base):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(6.0, 4.2), dpi=150)
+    x_max = max([p[0] for c in cur.values() for p in c[key]] or [0])
     for algo, c in cur.items():
         pts = c[key]
         x = np.array([p[0] for p in pts], float)
         m = np.array([p[1] for p in pts], float)
         ci = np.array([p[2] for p in pts], float)
         col = ALGO_COLOR.get(algo, "#777777")
-        ax.plot(x, m, color=col, lw=2, marker=ALGO_MARKER.get(algo, "o"), ms=4.5,
-                label="%s (n=%d)" % (ALGO_LABEL.get(algo, algo), max(p[3] for p in pts)))
+        label = "%s (n=%d)" % (ALGO_LABEL.get(algo, algo), max(p[3] for p in pts))
+        if len(pts) == 1 and x_max > 0:
+            # one eval point (random: a policy that does not learn, final eval only) = a flat
+            # reference level over the whole training axis
+            x, m, ci = np.array([0.0, x_max]), np.repeat(m, 2), np.repeat(ci, 2)
+            ax.plot(x, m, color=col, lw=1.6, ls="--", label=label + ", no training")
+        else:
+            ax.plot(x, m, color=col, lw=2, marker=ALGO_MARKER.get(algo, "o"), ms=4.5, label=label)
         ok = ~np.isnan(ci)
         if ok.any():
             lo, hi = m - ci, m + ci

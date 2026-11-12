@@ -37,7 +37,10 @@ latencies in ms, wall_clock in seconds (summed over resumed parts). TensorBoard:
 Notation: B = budget = 150 000 env steps. "x B" = given as a fraction of the budget.
 
 ### Random
-Uniform over the 15 joint actions. No parameters.
+Uniform over the 15 joint actions. No parameters. It does not learn, so it is not trained: `train.py --algo random`
+plays only the final eval (20 full-fight episodes per seed, logged at eval point B) and `plot_results.py` draws it as a
+flat dashed reference line over the whole training axis. A quit during that eval saves no `resume.pt`; the next start
+plays the whole eval again.
 
 ### DQN (Mnih et al. 2015)
 
