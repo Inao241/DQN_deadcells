@@ -1,18 +1,75 @@
 import gc
+import sys
 import time
 
 import torch
 import cv2
 import torchvision.transforms as transforms
-import dxcam
 import win32gui
 import numpy as np
+
+
+def _import_dxcam():
+    """`import dxcam`, but an adapter on which no D3D11 device can be made is skipped
+    instead of crashing the import.
+
+    dxcam 0.0.5 makes a D3D11 device on EVERY graphics adapter when it is imported (and again
+    whenever the factory is rebuilt) without checking that it worked, so one bad adapter
+    raises "ValueError: NULL COM pointer access" and nothing can be captured at all. Seen on
+    a cloud PC that lists a phantom second GPU with no screen. Such an adapter now has no
+    outputs, so dxcam's own factory leaves it out; capture on the real screen is unchanged."""
+    if "dxcam" in sys.modules:  # already imported (or a test's fake)
+        return sys.modules["dxcam"]
+    import importlib
+    import importlib.util
+    spec = importlib.util.find_spec("dxcam")
+    if spec is None:
+        raise ImportError("dxcam is not installed")
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules["dxcam"] = pkg  # parent package, so its submodules import before its __init__ runs
+    try:
+        try:
+            from dxcam.core import device as dev
+        except ImportError:  # other dxcam layout: plain import
+            del sys.modules["dxcam"]
+            return importlib.import_module("dxcam")
+        cls = dev.Device
+        if not getattr(cls, "_skip_bad_adapter", False):
+            orig_init, orig_outputs = cls.__post_init__, cls.enum_outputs
+
+            def __post_init__(self):
+                try:
+                    orig_init(self)
+                    ok = bool(self.device) and bool(self.im_context)
+                except (ValueError, OSError) as e:  # NULL COM pointer / failed COM call
+                    ok, err = False, e
+                else:
+                    err = "D3D11CreateDevice gave no device"
+                self._bad_adapter = not ok
+                if not ok:
+                    name = getattr(getattr(self, "desc", None), "Description", "?")
+                    print("(screen capture: skipping graphics adapter %r: %s)" % (name, err))
+
+            def enum_outputs(self):
+                return [] if getattr(self, "_bad_adapter", False) else orig_outputs(self)
+
+            cls.__post_init__, cls.enum_outputs, cls._skip_bad_adapter = __post_init__, enum_outputs, True
+        spec.loader.exec_module(pkg)
+    except BaseException:
+        for k in [k for k in sys.modules if k == "dxcam" or k.startswith("dxcam.")]:
+            del sys.modules[k]
+        raise
+    return pkg
+
+
+dxcam = _import_dxcam()
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 WINDOW_TITLE = "Dead cells"   # FindWindow is case-insensitive
 NO_FRAME_TIMEOUT_S = 10.0     # the game redraws at 60 fps: no new frame for this long = capture is broken
 RECOVER_TIMEOUT_S = 600.0     # give up (RuntimeError -> run stops cleanly, exit code 3) after this long
 RETRY_EVERY_S = 2.0
+START_ATTEMPTS = 5
 
 
 class CaptureLost(Exception):
@@ -41,7 +98,15 @@ class GetScreen:
             raise RuntimeError("Dead Cells window not found - is the game running?")
         self.region = self._window_region()
         self.size = (self.region[2] - self.region[0], self.region[3] - self.region[1])
-        self.cam = self._new_camera()
+        for attempt in range(START_ATTEMPTS):
+            try:
+                self.cam = self._new_camera(fresh=attempt > 0)
+                break
+            except Exception as e:  # e.g. the adapter with the screen failed this time (see _import_dxcam)
+                if attempt == START_ATTEMPTS - 1:
+                    raise RuntimeError("screen capture could not start after %d attempts: %r" % (START_ATTEMPTS, e))
+                print("(screen capture did not start: %r - retrying in %.0f s)" % (e, RETRY_EVERY_S))
+                time.sleep(RETRY_EVERY_S)
 
     # ------------------------------------------------------------------ capture
     def _window_region(self):
