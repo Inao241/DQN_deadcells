@@ -24,9 +24,13 @@ SPEED = None
 # start position). 16.2 s -> 11.9 s. Other speeds were not measured and keep the old waits.
 # FAST_LOAD_TIMEOUT_S 8 -> 10 s (2026-11-09): a load in the dqn seed2 baseline took longer than 8 s,
 # so all 3 recoveries timed out and the run quit.
+# FAST_DEATH_WAIT_S 5.3 -> 6.5 s (2026-11-11, double_per seed3 at ~90k): now and then the 1st R after
+# death was lost (player left standing at the closed gate by the respawn point, "R to open"), and it
+# took all 3 recoveries to get into the boss room. A fixed wait before the episode starts: costs
+# ~1.2 s per episode, does not change what the agent sees or learns.
 DEATH_WAIT_S, LOAD_WAIT_S = 8.0, 5.0
 FAST_RESET_SPEED = 3.0
-FAST_DEATH_WAIT_S, FAST_LOAD_TIMEOUT_S, FAST_LOAD_MARGIN_S = 5.3, 10.0, 0.5
+FAST_DEATH_WAIT_S, FAST_LOAD_TIMEOUT_S, FAST_LOAD_MARGIN_S = 6.5, 10.0, 0.5
 DOOR_STEP_G = 0.3  # game time; recovery: a step right between R retries, in case all keys were lost
 
 

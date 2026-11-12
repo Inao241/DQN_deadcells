@@ -286,13 +286,13 @@ def check_time_scale(C, root):
         timing.set_game_speed(3.0)
         walk3 = [0.066667, 0.333333, 0.066667]
         r3 = sleeps(E._reset)
-        check(r3 == [5.3] + walk3 + [0.5, 2.666667] and E.last_walk_extra_s == 0,
-              "3x: death wait 5.3 s, 0.5 s after the boss HP shows, same walk in game time (%s)" % r3)
+        check(r3 == [timing.FAST_DEATH_WAIT_S] + walk3 + [0.5, 2.666667] and E.last_walk_extra_s == 0,
+              "3x: death wait %.1f s, 0.5 s after the boss HP shows, same walk in game time (%s)" % (timing.FAST_DEATH_WAIT_S, r3))
         real_hp = E.hp_getter
         seq3 = iter([0] * 6)
         E.hp_getter = types.SimpleNamespace(get_boss_hp=lambda: next(seq3, 230000), get_self_hp=lambda: PLAYER_MAX)
         r = sleeps(E._reset)
-        check(r == [5.3] + walk3 + [timing.WALK_POLL_S] * 6 + [0.5, 2.666667],
+        check(r == [timing.FAST_DEATH_WAIT_S] + walk3 + [timing.WALK_POLL_S] * 6 + [0.5, 2.666667],
               "3x slow load: waits for the boss HP (6 polls), then the margin and the walk")
         E.hp_getter = types.SimpleNamespace(get_boss_hp=lambda: 0, get_self_hp=lambda: PLAYER_MAX)
         r = sleeps(E._reset)
