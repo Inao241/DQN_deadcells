@@ -2,7 +2,8 @@
 rem All training for the paper, in order (2026-11-18: re-run without the enrage curriculum):
 rem   [1/3] random baseline, 20 episodes (runs_tune\random_3x\seed0; no training, so unaffected)
 rem   [2/3] run_experiments.py: double_per_dueling, double_per, dqn, double x seeds 0-3
-rem         (runs_paper\), ~4.2 h per run incl. eval, ~68 h
+rem         (runs_paper\), ~4.4 h per run incl. the 20-episode evals of final.pt and best.pt
+rem         (eval.csv, eval_best.csv; 11-20: best.pt added, final.pt stays the main result), ~72 h
 rem   [3/3] RUN_baselines.bat: random, dqn, rainbow (= paper agent), btr, ppo x seeds 0-2,
 rem         seed-major (runs_baselines\), ~5 h per run
 rem The enrage-curriculum (enr50) runs of 11-02..11-18 are in runs_enr50\ (not used by the paper).
@@ -46,7 +47,7 @@ exit /b 1
 
 echo.
 echo [2/3] ablation queue at %GAME_SPEED%x, %MAX_STEPS% steps (skips what is already done)
-python run_experiments.py --runs-root runs_paper --game-speed %GAME_SPEED% --configs %ABL_CONFIGS% --random-baseline 0 --max-steps %MAX_STEPS% --seeds %ABL_SEEDS% --expect-player-hp %PLAYER_HP% "--extra=%PAPER_ARGS%"
+python run_experiments.py --runs-root runs_paper --game-speed %GAME_SPEED% --configs %ABL_CONFIGS% --random-baseline 0 --eval-best 1 --max-steps %MAX_STEPS% --seeds %ABL_SEEDS% --expect-player-hp %PLAYER_HP% "--extra=%PAPER_ARGS%"
 rem Not "if errorlevel 1": a crash code such as 0xC000041D is negative and would pass it
 if not "%ERRORLEVEL%"=="0" goto queue_failed
 

@@ -35,7 +35,7 @@ def runs():
     out = [("random baseline", os.path.join(HERE, v["RANDOM_DIR"]), None, [""])]
     for s in v["ABL_SEEDS"].split():
         for c in v["ABL_CONFIGS"].split():
-            out.append(("%s seed%s" % (c, s), os.path.join(HERE, "runs_paper", c, "seed%s" % s), steps, [""]))
+            out.append(("%s seed%s" % (c, s), os.path.join(HERE, "runs_paper", c, "seed%s" % s), steps, ["", "best"]))
     return out
 
 
@@ -78,6 +78,8 @@ def run_info(label, d, steps, evals, rate):
         state = "done"
     elif running:
         state = "TRAINING" if not done_train else "EVAL"
+    elif done_train:
+        state = "eval todo"
     elif ep or any(n for _, n, _ in ev):
         state = "stopped"
     else:

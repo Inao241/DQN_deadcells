@@ -75,6 +75,9 @@ def main():
     p.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
     p.add_argument("--max-steps", type=int, default=80000)
     p.add_argument("--eval-episodes", type=int, default=20)
+    p.add_argument("--eval-best", type=int, default=0, choices=[0, 1],
+                   help="1 = after the final.pt eval also evaluate best.pt (eval_best.csv, EVAL_BEST_DONE); "
+                        "finished runs without it get it on the next start")
     p.add_argument("--random-baseline", type=int, default=1, help="also evaluate a random agent once (1/0)")
     p.add_argument("--random-last", type=int, default=0, choices=[0, 1],
                    help="1 = put the random baseline eval at the END of the queue instead of first")
@@ -100,21 +103,31 @@ def main():
     if args.random_baseline:
         queue.insert(len(queue) if args.random_last else 0, ("random", None, 0))
 
+    def run_done(name, seed):
+        d = os.path.join(args.runs_root, name, "seed%d" % seed)
+        best = args.eval_best and name != "random"
+        return os.path.exists(os.path.join(d, "EVAL_DONE")) and (not best or os.path.exists(os.path.join(d, "EVAL_BEST_DONE")))
+
     mism = speed_mismatches(queue, args.runs_root, args.game_speed)
     if args.plan:
         for m in mism:
             print("WARNING: not %gx: %s" % (args.game_speed, m))
         for i, (name, flags, seed) in enumerate(queue):
             d = os.path.join(args.runs_root, name, "seed%d" % seed)
-            done = os.path.exists(os.path.join(d, "EVAL_DONE"))
-            print("%2d/%d  %-22s seed %d  %s" % (i + 1, len(queue), name, seed, "done" if done else "todo"))
+            if run_done(name, seed):
+                state = "done"
+            elif os.path.exists(os.path.join(d, "EVAL_DONE")):
+                state = "todo (best.pt eval)"
+            else:
+                state = "todo"
+            print("%2d/%d  %-22s seed %d  %s" % (i + 1, len(queue), name, seed, state))
         return 0
 
     if mism:
         log("stopping: --game-speed %g but these runs used another speed (use another --runs-root): %s"
             % (args.game_speed, "; ".join(mism)), args.runs_root)
         return 6
-    n_done = sum(os.path.exists(os.path.join(args.runs_root, n, "seed%d" % s, "EVAL_DONE")) for n, _, s in queue)
+    n_done = sum(run_done(n, s) for n, _, s in queue)
     log("queue: %d runs, %d already done" % (len(queue), n_done), args.runs_root)
     for i, (name, flags, seed) in enumerate(queue):
         d = os.path.join(args.runs_root, name, "seed%d" % seed)
@@ -145,6 +158,18 @@ def main():
             code = run([py, "evaluate.py", "--run-dir", d, "--episodes", str(args.eval_episodes),
                         "--game-speed", str(args.game_speed), "--expect-player-hp", str(args.expect_player_hp)],
                        args.runs_root, os.path.join(d, "EVAL_DONE"))
+            if code != 0:
+                log("stopping queue", args.runs_root)
+                return code
+        if args.eval_best and not os.path.exists(os.path.join(d, "EVAL_BEST_DONE")):
+            if not os.path.exists(os.path.join(d, "best.pt")):
+                log("no best.pt in %s: skipping its best.pt eval" % d, args.runs_root)
+                continue
+            title("[%s %s seed%d] eval best.pt" % (pos, name, seed))
+            code = run([py, "evaluate.py", "--run-dir", d, "--checkpoint", "best.pt", "--tag", "best",
+                        "--episodes", str(args.eval_episodes),
+                        "--game-speed", str(args.game_speed), "--expect-player-hp", str(args.expect_player_hp)],
+                       args.runs_root, os.path.join(d, "EVAL_BEST_DONE"))
             if code != 0:
                 log("stopping queue", args.runs_root)
                 return code
