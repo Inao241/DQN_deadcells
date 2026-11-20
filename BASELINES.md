@@ -18,13 +18,13 @@
 | Actions | the same 3 moves x 5 actions, as one `Discrete(15)` (`joint = move * 5 + action`) |
 | Reward | race reward, lambda 0.25, win bonus 50 (paper setting). No reward clipping for any algorithm |
 | Episode rules | as `train_ablation.py`: RunGuard, glitch wins and capture losses not learned from, 5000-step cap, `force_end_episode` |
-| Enrage curriculum | 50 % of training episodes start at 31 % boss HP (paper setting); the draw uses its own RNG seeded by `--seed`, so all algorithms get the same curriculum sequence per seed. Eval: always full fights |
+| Enrage curriculum | off (paper setting since 2026-11-18): every training and eval episode is a full fight. The code still supports it (`enrage_start_prob` > 0: that share of training episodes starts at `enrage_start_frac` boss HP, drawn from an RNG seeded by `--seed`), but the earlier enr50 runs (in `runs_enr50/`) won those starts by plain attacking without it carrying over to full fights |
 | Game speed | 3x |
 | Budget | 150 000 training env steps (agent decisions); training stops exactly there (the cut episode is logged as `budget`). Eval steps don't count |
 | Eval | greedy policy (no epsilon, noise off, PPO `deterministic=True`) for 5 episodes at step 0 and every 15 000 steps (at the next training episode end), and 20 episodes at 150 000. Glitch / capture-lost eval episodes are logged and replayed |
 | Real time | the game is never paused, for any algorithm (as in `train_ablation.py`): select -> keys -> capture -> learn -> next step, all synchronous. Every agent does a dry-run warmup (real forward/backward/optimizer step on dummy data, then all weights, optimizer state and RNGs restored) before the first episode, so CUDA init doesn't show as a stall in the game |
 | Latency | per step: wall time from "observation ready" to "action sent" (selection + learning + bookkeeping). Logged per episode: mean, p95, max |
-| Seeds | `--seed` seeds python `random`, NumPy, torch (+CUDA), the agent's own RNG, the action space, SB3 and the curriculum RNG. The game itself is not deterministic |
+| Seeds | `--seed` seeds python `random`, NumPy, torch (+CUDA), the agent's own RNG, the action space, SB3 and the curriculum RNG (unused while the curriculum is off). The game itself is not deterministic |
 
 `episodes.csv` (one row per episode, train and eval): `algo, seed, env_step, wall_clock, episode_return,
 episode_length, boss_damage_dealt, player_hp_lost, win, is_eval, mean_action_latency`, then extras

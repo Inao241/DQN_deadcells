@@ -3,10 +3,10 @@
     python paper_progress.py              (once)
     python paper_progress.py --watch 60   (refresh every 60 s; PROGRESS.bat does this)
 
-The runs come from the same places RUN_paper.bat uses: the random baseline, the
-double_per_dueling seeds of tune_plan.json (runs_tune\\) and ABL_CONFIGS x ABL_SEEDS of
-RUN_paper.bat (runs_paper\\). Only reads files, so it is safe to run while training
-(per-run detail: check_progress.py <run dir>).
+The runs come from the same places RUN_paper.bat uses: the random baseline and
+ABL_CONFIGS x ABL_SEEDS of RUN_paper.bat (runs_paper\\; since 2026-11-18 this includes
+double_per_dueling). The baselines (runs_baselines\\) are not shown. Only reads files, so it
+is safe to run while training (per-run detail: check_progress.py <run dir>).
 """
 import argparse
 import csv
@@ -33,13 +33,6 @@ def runs():
     v = bat_vars()
     steps = int(v["MAX_STEPS"])
     out = [("random baseline", os.path.join(HERE, v["RANDOM_DIR"]), None, [""])]
-    with open(os.path.join(HERE, "tune_plan.json"), encoding="utf-8") as f:
-        plan = json.load(f)
-    cand = [c for c in plan["candidates"] if not c.get("skip")][0]
-    base = os.path.join(HERE, "runs_tune", "%s_%gx%s" % (plan["config"], float(plan["speed"]), cand["name"]))
-    for s in [plan.get("tune_seed", 0)] + plan.get("seeds_after_pass", []):
-        out.append(("%s seed%d" % (plan["config"], s), os.path.join(base, "seed%d" % s),
-                    int(cand.get("steps", plan["steps"])), ["", "best"]))
     for s in v["ABL_SEEDS"].split():
         for c in v["ABL_CONFIGS"].split():
             out.append(("%s seed%s" % (c, s), os.path.join(HERE, "runs_paper", c, "seed%s" % s), steps, [""]))

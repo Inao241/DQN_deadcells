@@ -1,12 +1,12 @@
 # Shared by EVERY algorithm (train.py refuses an algo config that sets any of these keys).
-# Values = the paper's setting (runs_tune/double_per_dueling_3x_enr50_lam025_win50_buf30k_te2).
+# Values = the paper's setting (= PAPER_ARGS in RUN_paper.bat). 2026-11-18: no enrage curriculum.
 budget: 150000            # training env steps (agent decisions), same for every algorithm
 env:
   game_speed: 3.0
   reward: race
   reward_lambda: 0.25
   reward_win_bonus: 50.0
-  enrage_start_prob: 0.5  # training episodes only; eval is always a full fight
+  enrage_start_prob: 0.0  # 0 = off (every episode a full fight). The enr50 runs are in runs_enr50/
   enrage_start_frac: 0.31
   max_episode_steps: 5000
   expect_player_hp: 15482
