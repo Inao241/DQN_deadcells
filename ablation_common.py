@@ -182,6 +182,19 @@ class Learner:
         return move, action
 
     @torch.no_grad()
+    def act_with_q(self, state, boss_frac, player_frac):
+        """Same greedy choice as act(), plus the online nets' Q-values (for the eval step log):
+        q_action = Q of all 5 actions, q_move = Q of the 3 moves given the chosen action."""
+        d = self.device
+        s = state.unsqueeze(0).to(d)
+        b = torch.tensor([[boss_frac]], dtype=torch.float32, device=d)
+        p = torch.tensor([[player_frac]], dtype=torch.float32, device=d)
+        qa = self.action_net(s, b, p)[0]
+        action = int(qa.argmax())
+        qm = self.move_net(s, self._onehot(torch.tensor([action], device=d)))[0]
+        return int(qm.argmax()), action, qa.cpu().tolist(), qm.cpu().tolist()
+
+    @torch.no_grad()
     def _next_action(self, bt, use_online):
         net = self.action_net if use_online else self.action_tgt
         return net(bt["new_state"], bt["new_boss"], bt["new_player"]).argmax(1)
@@ -667,6 +680,24 @@ DAMAGE_FIELDS = [
     "action", "move", "prev_actions", "defended_recent", "frames",
 ]
 
+# eval step log (one row per step): what the nets believed (Q) next to what happened (reward,
+# HP). Q columns are empty for the random / human agents. explore=1: the action was random (--eps).
+STEP_FIELDS = (
+    ["episode", "step_in_episode", "global_step", "action", "move", "explore",
+     "boss_frac_in", "player_frac_in", "reward", "done", "win",
+     "damage_taken", "boss_damage", "boss_hp_misread"]
+    + ["q_" + a for a in ACTION_NAMES] + ["qm_" + m for m in MOVE_NAMES]
+    + ["q_taken", "qm_taken", "q_gap"]
+)
+
+# eval boss-hit log: every step where the boss lost HP. The game registers a hit some steps
+# after the key press, so the actions before the hit are kept too (prev_actions).
+BOSS_HIT_FIELDS = [
+    "episode", "step_in_episode", "t_in_episode_s", "global_step", "boss_damage", "killing_blow",
+    "boss_hp_before", "boss_hp_after", "boss_hp_frac", "player_hp_frac",
+    "action", "move", "prev_actions", "attacked_recent",
+]
+
 
 class EpisodeStats:
     def __init__(self):
@@ -782,6 +813,62 @@ class DamageRecorder:
             defended_recent=int(any(a in DEFENSIVE_ACTIONS for a in window)),
             frames=frames,
         ))
+
+
+class StepRecorder:
+    """Eval only: one row per step (Q-values, reward, HP changes) and one row per hit on the boss.
+    The Q-values against the discounted return that actually followed show over-/underestimation
+    (analyze_qvalues.py); the boss hits show which actions deal the damage."""
+
+    def __init__(self, run_dir, steps_csv, boss_csv, history=4):
+        self.steps = CsvLogger(os.path.join(run_dir, steps_csv), STEP_FIELDS)
+        self.boss = CsvLogger(os.path.join(run_dir, boss_csv), BOSS_HIT_FIELDS)
+        self.recent = collections.deque(maxlen=history)
+
+    def new_episode(self):
+        self.recent.clear()
+
+    def observe(self, episode, ep_stats, global_step, move, action, res, boss_frac_in, player_frac_in,
+                explore, q=None, glitch=False):
+        """ep_stats.steps must not yet include this step (call before ep_stats.add_step).
+        q = (q_action list, q_move list) from Learner.act_with_q, or None."""
+        prev_actions = list(self.recent)
+        self.recent.append(action)
+        bdmg = max(0, res.prev_boss_hp - res.new_boss_hp)
+        # same rule as race_reward: a one-step boss drop this big is an HP misread, not a hit
+        misread = int(glitch or (bdmg > RACE_MAX_BOSS_STEP * res.boss_max_hp and not res.win))
+        row = dict(
+            episode=episode, step_in_episode=ep_stats.steps, global_step=global_step,
+            action=ACTION_NAMES[action], move=MOVE_NAMES[move], explore=int(explore),
+            boss_frac_in=round(boss_frac_in, 5), player_frac_in=round(player_frac_in, 5),
+            reward=round(res.reward, 5), done=int(res.done), win=int(res.win and not glitch),
+            damage_taken=res.damage_taken, boss_damage=0 if misread else bdmg, boss_hp_misread=misread,
+        )
+        if q is not None:
+            qa, qm = q
+            row.update({"q_" + a: round(v, 4) for a, v in zip(ACTION_NAMES, qa)})
+            row.update({"qm_" + m: round(v, 4) for m, v in zip(MOVE_NAMES, qm)})
+            top2 = sorted(qa, reverse=True)[:2]
+            row.update(q_taken=round(qa[action], 4), qm_taken=round(qm[move], 4),
+                       q_gap=round(top2[0] - top2[1], 4))
+        self.steps.write(row)
+        if bdmg > 0 and not misread:
+            window = prev_actions[-2:] + [action]
+            self.boss.write(dict(
+                episode=episode, step_in_episode=ep_stats.steps,
+                t_in_episode_s=round(time.time() - ep_stats.t_start, 3), global_step=global_step,
+                boss_damage=bdmg, killing_blow=int(res.win),
+                boss_hp_before=res.prev_boss_hp, boss_hp_after=res.new_boss_hp,
+                boss_hp_frac=round(max(res.prev_boss_hp, 0) / res.boss_max_hp, 5),
+                player_hp_frac=round(player_frac_in, 5),
+                action=ACTION_NAMES[action], move=MOVE_NAMES[move],
+                prev_actions="|".join(ACTION_NAMES[a] for a in prev_actions),
+                attacked_recent=int(any(a == 0 for a in window)),
+            ))
+
+    def close(self):
+        self.steps.close()
+        self.boss.close()
 
 
 def check_pause_or_quit():

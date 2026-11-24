@@ -49,6 +49,7 @@
 | `run_experiments.py` | 无人值守跑完整队列，已完成的自动跳过，中断后重跑同一命令即可。给每个训练 run 传 `--queue-pos k/N`（在整个队列里的位置，已完成的也算；默认队列 N = 13：random + 4 config × 3 seeds）；eval 时窗口标题显示 `[k/N <config> seedX] eval`。`--plan` 也带编号。**`--random-last 1`**（10-31 新增）：random baseline eval 排到队列最后（默认 0 = 最前），`RUN_queue.bat` 用 1 |
 | `analyze.py` | 结果表（含 LaTeX）、learning curve、hierarchical bootstrap CI、Glass's δ、延迟分解、算力成本 |
 | `analyze_damage.py` | 受伤时 agent 在做什么、被哪个 boss 招式打中（按伤害值聚类）、死因、战斗阶段；生成每类招式的截图，让人命名 |
+| `analyze_qvalues.py` | （11-23 新增）Q 值高估/低估：每个 greedy 步的 Q(s,a) 对比之后实际拿到的折扣回报 G（gamma 取 run 的 config），按战斗阶段和胜负拆分；打中 boss 的统计（每局次数、每次按攻击造成的伤害、命中时及前 1-2 步的动作 = 游戏的命中延迟）；每个阶段的伤害交换（boss 掉血 / 自己掉血）。`--tag best` 读 best.pt 的 eval。读 `evaluate.py` 11-23 起写的 `eval[_TAG]_steps.csv`（每步 5 个 action 的 Q、给定所选 action 的 3 个 move Q、reward、HP 变化）和 `eval[_TAG]_boss_hits.csv`（每次打中 boss）。之前的 eval 没有这些文件，要用新 tag 重新 eval（如 `--tag diag`） |
 | `check_progress.py` | （10-31 新增）训练中途看进度，只读 `episodes.csv`，可以在另一个窗口随时跑：`python check_progress.py runs\double_per_dueling\seed0`（可给多个 run，`--group N` 每行局数，默认 20）。每行：局号、global step、ε、boss 剩余 frac 均值和最低、return、局长、5 个 action 的占比、win/其他。下面打印同 config 旧 reward seed0 的每 20 局曲线作对照，并给粗略警告：ε < 0.1 且 attack < 10%（只躲避塌缩）、40k 步时 boss 还剩 > 90%、60k 步时还剩 > 75%；ε ≥ 0.1 时提示还在探索、太早判断。阈值是按旧 reward 的 4 条 seed0 曲线粗估的 |
 | `selftest.py` | 用假游戏测试整个流程，不需要开 Dead Cells。每次运行前会先删掉自己的 `selftest_runs/`、`selftest_analysis/`。假游戏现在也模拟"玩家死后 boss 指针读出 0" |
 | `speedhack.py` + `speedhack_dll/dqn_speedhack.lua` | 从 Python 调用 **CE 7.7 本体的 speedhack** 做 2x（见下）；`python speedhack.py --detect` 检查当前游戏是否已加速 |
@@ -75,7 +76,7 @@
 - `run_experiments.py` 新增 `--expect-player-hp`，会传给 train 和 evaluate。
 
 **中断与续跑（2026-10-26 新增）**：
-- **eval 可续跑**：`evaluate.py` 发现 `eval.csv` 里有没跑完的局（没有 `EVAL_DONE`），就从已有的局接着跑（局之间独立、策略固定，所以续跑和一次跑完是同一个实验）。被 q 切断的那一局留下的受伤记录会从 `eval_damage_events.csv` 删掉，截图移到 `damage_frames/_unfinished_episodes/`。续跑时换一个随机种子（seed + 7919 × 已有局数），random baseline 不会重放第 0 局的动作序列。
+- **eval 可续跑**：`evaluate.py` 发现 `eval.csv` 里有没跑完的局（没有 `EVAL_DONE`），就从已有的局接着跑（局之间独立、策略固定，所以续跑和一次跑完是同一个实验）。被 q 切断的那一局留下的受伤记录会从 `eval_damage_events.csv` 删掉（step log 和 boss hit log 同样），截图移到 `damage_frames/_unfinished_episodes/`。续跑时换一个随机种子（seed + 7919 × 已有局数），random baseline 不会重放第 0 局的动作序列。
 - 设置记在 `eval_meta.json`（agent、checkpoint、eps、game_speed、max_episode_steps、Python 路径）；设置变了、eval 已经完成、或加 `--fresh` 时从头开始，旧文件改名为 `*.old_<时间>`（不会再覆盖之前的备份），旧截图移到 `damage_frames/eval_old_<时间>/`（以前新一轮会覆盖同名截图）。
 - **训练续跑（2026-10-26 中午新增）**：按 q、游戏错误（exit 3）、Ctrl+C 退出时，`train_ablation.py` 存 `resume.pt`（nets、target nets、Adam、replay buffer + PER priority、Python/NumPy/torch RNG、RunGuard 历史、计数器、累计 wall time）和 `resume.json`（可读摘要）。另外每 20 局（`--resume-every`）存一次，防止进程被直接关掉。重跑同一命令就从那里接着跑，`config.json` 的 `resumes` 和 `summary.json` 的 `resumes` 记录续跑次数。
   - 按 q 时先把这一局结束掉（把玩家 HP 设为 1，等 boss 打一下，和 glitch 局的处理一样），游戏处在正常的死亡后状态，下次 reset 能直接用。结束失败会提示手动处理。

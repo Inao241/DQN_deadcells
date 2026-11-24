@@ -10,6 +10,7 @@ New files (the original `train.py` / `run.py` are untouched):
 | `run_experiments.py` | runs the whole queue unattended (skip finished runs, safe to re-run) |
 | `analyze.py` | results table (+ LaTeX), learning curves, bootstrap CIs, Glass's δ, latency, compute cost |
 | `analyze_damage.py` | what the agent was doing when hit, which boss attack hit it, cause of death |
+| `analyze_qvalues.py` | Q-value over-/underestimation (Q vs. the return that followed), boss hits, damage race per fight phase |
 | `selftest.py` | checks the whole pipeline with a fake game, no Dead Cells needed |
 | `speedhack.py` | runs the game at 2x with Cheat Engine 7.7's own speedhack, no clicking in CE (see below) |
 
@@ -70,6 +71,13 @@ You play (at normal 1x speed by default); the script only records HP and hits.
 ## 4. Analysis
     python analyze.py          # -> analysis/results.md, results_table.tex, fig_*.png
     python analyze_damage.py   # -> analysis/damage_report.md, damage_clusters/*.png
+    python analyze_qvalues.py  # -> analysis/qvalue_report.md, fig_q_*.png (add --tag best for the best.pt eval)
+
+`analyze_qvalues.py` reads the step logs that `evaluate.py` writes since 2026-11-23
+(`eval[_TAG]_steps.csv`: every step's Q-values, reward, HP changes; `eval[_TAG]_boss_hits.csv`:
+every hit on the boss). Evals from before that have none; re-evaluate them under a new tag, e.g.
+`python evaluate.py --run-dir runs_paper/dqn/seed0 --tag diag --game-speed 3.0 --expect-player-hp 15482`
+then `python analyze_qvalues.py --runs-root runs_paper --tag diag`.
 
 Damage groups ≈ boss attacks (each attack deals a fixed amount). Open
 `analysis/damage_clusters/cluster_*.png`, rename the attacks in

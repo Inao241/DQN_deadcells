@@ -959,6 +959,16 @@ def main():
         code = evaluate.main(["--run-dir", d, "--episodes", "4", "--no-resize-window", "--device", DEVICE],
                              check_keys=lambda: False)
         check(code == 0 and len(read_csv(os.path.join(d, "eval.csv"))) == 4, "%s: 4 eval episodes" % name)
+        ev_rows, st = read_csv(os.path.join(d, "eval.csv")), read_csv(os.path.join(d, "eval_steps.csv"))
+        bh = read_csv(os.path.join(d, "eval_boss_hits.csv"))
+        n_steps = sum(int(r["steps"]) for r in ev_rows if r["outcome"] != "capture_lost")
+        check(len(st) == n_steps and all(r["q_taken"] not in ("", None) for r in st) and
+              all(r["q_" + r["action"]] == r["q_taken"] for r in st),
+              "%s: step log has one row per step with Q-values (%d rows, %d steps)" % (name, len(st), n_steps))
+        boss_dmg = sum(float(r["boss_damage"]) for r in st)
+        check(len(bh) > 0 and abs(sum(float(r["boss_damage"]) for r in bh) - boss_dmg) < 1e-6 and
+              len(bh) == sum(float(r["boss_damage"]) > 0 for r in st),
+              "%s: boss-hit log matches the step log (%d hits)" % (name, len(bh)))
     d = os.path.join(root, "random", "seed0")
     SCREEN_LOSE_AT.update({60})  # an outage in the first eval episode: it is logged and replaced
     code = evaluate.main(["--random", "--run-dir", d, "--episodes", "4", "--no-resize-window"], check_keys=lambda: False)
@@ -995,6 +1005,11 @@ def main():
           "hits of the cut-off episode (%d) are dropped, their frames moved aside" % len(cut))
     missing = [r["frames"] for r in read_csv(dmg_path) if r.get("frames") and not os.path.exists(os.path.join(d, "damage_frames", r["frames"]))]
     check(not missing, "every logged hit still has its frame (%d missing)" % len(missing))
+    st = read_csv(os.path.join(d, "eval_steps.csv"))
+    st_eps = {int(r["episode"]) for r in st}
+    n_steps = sum(int(r["steps"]) for r in ev if r["outcome"] != "capture_lost")
+    check(st_eps <= set(eps) and len(st) == n_steps and all(r["q_taken"] == "" and r["explore"] == 1 for r in st),
+          "resumed eval: steps of the cut-off episode dropped (%d rows, %d steps), random agent has no Q" % (len(st), n_steps))
     code3 = evaluate.main(eargs[:4] + ["1", "--no-resize-window", "--seed", "3"], check_keys=lambda: False)
     olds = [f for f in os.listdir(d) if f.startswith("eval.csv.old_")]
     old_frames = os.path.join(d, "damage_frames", "eval_" + olds[0][len("eval.csv."):]) if olds else ""
@@ -1015,13 +1030,16 @@ def main():
     check(any(f.startswith("eval_") for f in frames), "hit frames saved during eval (%d files)" % len(frames))
 
     print("\n[5] analysis scripts")
-    for script in ("analyze.py", "analyze_damage.py"):
+    for script in ("analyze.py", "analyze_damage.py", "analyze_qvalues.py"):
         r = subprocess.run([sys.executable, script, "--runs-root", "selftest_runs", "--out", "selftest_analysis"],
                            capture_output=True, text=True)
         check(r.returncode == 0, script + ("" if r.returncode == 0 else "\n" + r.stderr[-1500:]))
     rep = open(os.path.join("selftest_analysis", "damage_report.md"), encoding="utf-8").read()
     found = [a for a in ATTACKS if ("~%d dmg" % a) in rep]
     check(len(found) == 3, "damage grouping recovers the 3 fake boss attacks %s" % ATTACKS)
+    qrep = open(os.path.join("selftest_analysis", "qvalue_report.md"), encoding="utf-8").read()
+    check("| Double + PER + Dueling |" in qrep and os.path.exists(os.path.join("selftest_analysis", "fig_q_calibration.png")),
+          "Q-value report covers the trained configs")
 
     check_time_scale(C, root)
 

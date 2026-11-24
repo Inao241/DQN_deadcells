@@ -7,10 +7,12 @@
 Writes into --run-dir:
     eval.csv                 one row per evaluation episode
     eval_damage_events.csv   every hit taken during evaluation
+    eval_steps.csv           every step: Q-values of the nets, reward, HP changes (analyze_qvalues.py)
+    eval_boss_hits.csv       every hit on the boss: damage, the agent's action and the ones before
     damage_frames/eval_*.png frames before/after every hit (for the damage analysis)
     EVAL_DONE
     eval_meta.json           settings of this eval (a resumed eval must use the same ones)
-With --tag X every name gets the tag (eval_X.csv, eval_X_damage_events.csv, eval_X_meta.json,
+With --tag X every name gets the tag (eval_X.csv, eval_X_damage_events.csv, eval_X_steps.csv, eval_X_meta.json,
 EVAL_X_DONE, damage_frames/eval_X_*.png), so a second eval of the same run, e.g.
     python evaluate.py --run-dir runs_long/double_per/seed1 --checkpoint best.pt --tag best
 is kept next to the default one and never touches eval.csv.
@@ -108,12 +110,13 @@ def eval_names(tag=""):
     """File names of one eval: tag "" -> eval.csv ..., tag "best" -> eval_best.csv ..."""
     t = ("_" + tag) if tag else ""
     return dict(csv="eval%s.csv" % t, dmg="eval%s_damage_events.csv" % t, done="EVAL%s_DONE" % t.upper(),
-                meta="eval%s_meta.json" % t, prefix="eval%s_" % t)
+                meta="eval%s_meta.json" % t, prefix="eval%s_" % t,
+                steps="eval%s_steps.csv" % t, boss="eval%s_boss_hits.csv" % t)
 
 
 def eval_files(tag=""):
     n = eval_names(tag)
-    return (n["csv"], n["dmg"], n["done"], n["meta"])
+    return (n["csv"], n["dmg"], n["done"], n["meta"], n["steps"], n["boss"])
 
 
 EVAL_FILES = eval_files("")  # the default eval (kept for other scripts)
@@ -149,11 +152,28 @@ def _archive(run_dir, tag=""):
             os.replace(os.path.join(frame_dir, f), os.path.join(dest, f))
 
 
+def _drop_rows(path, keep):
+    """Rewrite a per-step/per-hit CSV with only the rows whose episode is in `keep`.
+    Returns the rows dropped."""
+    rows = _read_rows(path)
+    dropped = [r for r in rows if r["episode"] not in keep]
+    if dropped:
+        with open(path, newline="") as f:
+            fields = csv.DictReader(f).fieldnames
+        tmp = path + ".tmp"
+        with open(tmp, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(r for r in rows if r["episode"] in keep)
+        os.replace(tmp, path)
+    return dropped
+
+
 def _prepare_resume(run_dir, meta, fresh, tag=""):
     """Returns the eval.csv rows to continue from ([] = start over).
 
     Drops what an unfinished last episode left behind (hits in eval_damage_events.csv
-    and their frames, without a row in eval.csv), so the files stay consistent."""
+    and their frames, steps and boss hits, without a row in eval.csv), so the files stay consistent."""
     names = eval_names(tag)
     rows = _read_rows(os.path.join(run_dir, names["csv"]))
     meta_path = os.path.join(run_dir, names["meta"])
@@ -175,25 +195,16 @@ def _prepare_resume(run_dir, meta, fresh, tag=""):
             print("starting a new eval (%s); old files kept as *.old_<time>" % reason)
             _archive(run_dir, tag)
         return []
-    dmg_path = os.path.join(run_dir, names["dmg"])
     episodes = {r["episode"] for r in rows}
-    dmg = _read_rows(dmg_path)
-    orphans = [r for r in dmg if r["episode"] not in episodes]
-    if orphans:  # hits of the episode that was cut off
-        part_dir = os.path.join(run_dir, "damage_frames", "_unfinished_episodes")
-        for r in orphans:
-            src = os.path.join(run_dir, "damage_frames", r.get("frames") or "")
-            if r.get("frames") and os.path.exists(src):
-                os.makedirs(part_dir, exist_ok=True)
-                os.replace(src, os.path.join(part_dir, r["frames"]))
-        with open(dmg_path, newline="") as f:
-            fields = csv.DictReader(f).fieldnames
-        tmp = dmg_path + ".tmp"
-        with open(tmp, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=fields)
-            w.writeheader()
-            w.writerows(r for r in dmg if r["episode"] in episodes)
-        os.replace(tmp, dmg_path)
+    orphans = _drop_rows(os.path.join(run_dir, names["dmg"]), episodes)  # hits of the episode that was cut off
+    part_dir = os.path.join(run_dir, "damage_frames", "_unfinished_episodes")
+    for r in orphans:
+        src = os.path.join(run_dir, "damage_frames", r.get("frames") or "")
+        if r.get("frames") and os.path.exists(src):
+            os.makedirs(part_dir, exist_ok=True)
+            os.replace(src, os.path.join(part_dir, r["frames"]))
+    for k in ("steps", "boss"):
+        _drop_rows(os.path.join(run_dir, names[k]), episodes)
     return rows
 
 
@@ -223,7 +234,7 @@ def main(argv=None, session_factory=None, check_keys=None):
 
     meta = dict(agent=agent_kind, checkpoint=args.checkpoint if learner else "",
                 eps=args.eps if agent_kind == "model" else None, game_speed=args.game_speed,
-                max_episode_steps=args.max_episode_steps, python_exe=sys.executable, **rcfg)
+                max_episode_steps=args.max_episode_steps, python_exe=sys.executable, step_log=1, **rcfg)
     names = eval_names(args.tag)
     prev = _prepare_resume(args.run_dir, meta, args.fresh, args.tag)
     C.write_json(os.path.join(args.run_dir, names["meta"]), meta)
@@ -240,6 +251,7 @@ def main(argv=None, session_factory=None, check_keys=None):
     ep_log = C.CsvLogger(os.path.join(args.run_dir, names["csv"]), ["agent", "checkpoint"] + C.EPISODE_FIELDS)
     dmg = C.DamageRecorder(args.run_dir, names["dmg"],
                            frame_prob=0.0 if args.no_frames else 1.0, prefix=names["prefix"])
+    steps = C.StepRecorder(args.run_dir, names["steps"], names["boss"])
     session = (session_factory or (lambda: C.GameSession(
         resize_window=not args.no_resize_window, game_speed=args.game_speed, **rcfg)))()
     if agent_kind == "human":
@@ -255,14 +267,21 @@ def main(argv=None, session_factory=None, check_keys=None):
             guard.after_reset(getattr(session, "inner", session))  # human: write through to the real session
             ep = C.EpisodeStats()
             dmg.new_episode()
+            steps.new_episode()
             while True:
                 if check_keys():
                     raise KeyboardInterrupt
                 t0 = time.perf_counter()
-                if agent_kind != "model" or random.random() < args.eps:
+                boss_in, player_in = session.boss_frac, session.player_frac
+                q = None
+                explore = agent_kind != "model" or random.random() < args.eps
+                if learner:  # Q-values also on explore steps (the step log keeps them, flagged)
+                    move, action, qa, qm = learner.act_with_q(session.state, boss_in, player_in)
+                    q = (qa, qm)
+                if explore:
                     move, action = random.randint(0, C.N_MOVES - 1), random.randint(0, C.N_ACTIONS - 1)
-                else:
-                    move, action = learner.act(session.state, session.boss_frac, session.player_frac)
+                    if q is not None:  # qm was for the greedy action; the move head given the random one is not logged
+                        q = (q[0], [float("nan")] * C.N_MOVES)
                 if agent_kind == "human":
                     move, action = C.N_MOVES - 1, C.N_ACTIONS - 1  # unknown -> logged as stay/none
                 t_select = time.perf_counter() - t0
@@ -273,6 +292,8 @@ def main(argv=None, session_factory=None, check_keys=None):
                 truncated = (not res.done) and (ep.steps + 1) >= args.max_episode_steps
                 if not lost:  # damage over a capture outage is not one hit
                     dmg.observe(episode, ep, global_step, move, action, res, res.done and not res.win)
+                    steps.observe(episode, ep, global_step, move, action, res, boss_in, player_in,
+                                  explore and agent_kind != "human", q, glitch)
                 ep.add_step(move, action, res.reward, t_select, res.t_env, res.t_capture, 0.0, None)
                 if res.done or truncated or glitch or lost:
                     break
@@ -301,6 +322,7 @@ def main(argv=None, session_factory=None, check_keys=None):
     finally:
         ep_log.close()
         dmg.log.close()
+        steps.close()
     print("win rate: %d/%d%s" % (wins, args.episodes, " (%s)" % args.checkpoint if learner else ""))
     return code
 
