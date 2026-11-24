@@ -526,6 +526,87 @@ def read_rows(path):
         return list(_csv.DictReader(f))
 
 
+def check_snapshots(C, train_ablation, evaluate, root):
+    print("\n[3s] policy snapshots every N steps survive q / rollback and can be evaluated")
+    d = os.path.join(root, "snapshots", "seed0")
+    args = ["--run-dir", d, "--seed", "3", "--max-steps", "900", "--snapshot-every", "200", "--snapshot-from", "200",
+            "--batch-size", "32", "--capacity", "300", "--max-episode-steps", "120", "--no-resize-window",
+            "--device", DEVICE, "--max-glitches", "1000", "--resume-every", "2"]
+
+    def quit_after(k):
+        n = [0]
+
+        def f():
+            n[0] += 1
+            return n[0] >= k
+        return f
+
+    def saved():
+        return {k: torch.load(p, map_location="cpu", weights_only=False)["extra"]["global_step"]
+                for k, p in C.list_snapshots(d)}
+    train_ablation.main(args, check_keys=quit_after(230))  # q at step 229
+    early = os.path.join(root, "_snap_resume.pt")
+    shutil.copy(os.path.join(d, "resume.pt"), early)
+    train_ablation.main(args, check_keys=quit_after(300))  # continues to ~529
+    before = saved()
+    check(400 in before and all(s >= k for k, s in before.items()), "snapshots written while training (%s)" % before)
+    shutil.copy(early, os.path.join(d, "resume.pt"))  # as if killed: back to step 229
+    code = train_ablation.main(args, check_keys=lambda: False)
+    after = saved()
+    check(code == 0 and sorted(after) == [200, 400, 600, 800] and all(k <= s < k + 200 for k, s in after.items()),
+          "after a rollback to step 229 and the finish: one snapshot per 200 steps from 200, none >= max steps (%s)"
+          % after)
+    check(all(s != before[k] for k, s in after.items() if k in before and before[k] > 229),
+          "snapshots saved after the resume point were replaced by the new trajectory's")
+    sz = os.path.getsize(C.snapshot_path(d, 400)) / os.path.getsize(os.path.join(d, "final.pt"))
+    check(sz < 0.5, "a snapshot is the online nets only (%.0f%% of final.pt)" % (100 * sz))
+    code = evaluate.main(["--run-dir", d, "--checkpoint", os.path.relpath(C.snapshot_path(d, 400), d),
+                          "--tag", C.snapshot_tag(400), "--episodes", "2", "--no-resize-window", "--device", DEVICE],
+                         check_keys=lambda: False)
+    ev = read_rows(os.path.join(d, "eval_s400.csv"))
+    check(code == 0 and len(ev) >= 2 and os.path.exists(os.path.join(d, "EVAL_S400_DONE"))
+          and ev[0]["checkpoint"].replace("\\", "/") == "snapshots/step_400.pt",
+          "evaluate.py runs a snapshot (eval_s400.csv, EVAL_S400_DONE, %d episodes)" % len(ev))
+    check(C.snapshot_tag(110000) == "s110k" and C.list_snapshots(os.path.join(root, "nope")) == []
+          and C.parse_step_label("110k") == 110000, "snapshot names: step_110k.pt / tag s110k")
+
+
+def check_prepare_extension(C, train_ablation, evaluate, root):
+    print("\n[3t] prepare_extension.py: copy finished runs to a new root, the queue's trainer continues them")
+    import prepare_extension as PX
+    src_root, dst_root = os.path.join(root, "px_src"), os.path.join(root, "px_dst")
+    extra = ("--batch-size 32 --capacity 300 --max-episode-steps 120 --no-resize-window --device %s "
+             "--max-glitches 1000 --keep-resume --snapshot-every 100 --snapshot-from 300" % DEVICE)
+    run_args = lambda d, steps: ["--run-dir", d, "--double", "1", "--per", "0", "--dueling", "0", "--seed", "0",
+                                 "--max-steps", str(steps), "--game-speed", "2", "--expect-player-hp", "0"] + extra.split()
+    src = os.path.join(src_root, "double", "seed0")
+    train_ablation.main(run_args(src, 400), check_keys=lambda: False)
+    evaluate.main(["--run-dir", src, "--episodes", "2", "--no-resize-window", "--device", DEVICE], check_keys=lambda: False)
+    before = sorted(os.listdir(src))
+    px = ["--src", src_root, "--dst", dst_root, "--from-steps", "400", "--game-speed", "2", "--expect-player-hp", "0",
+          "--extra=" + extra]
+    check(PX.main(px + ["--extra=" + extra.replace("--capacity 300", "--capacity 301")]) == 1
+          and not os.path.exists(dst_root), "a run whose settings differ from the queue's stops the copy (nothing copied)")
+    check(PX.main(px) == 0, "copied")
+    dst = os.path.join(dst_root, "double", "seed0")
+    names = set(os.listdir(dst))
+    check(sorted(os.listdir(src)) == before, "the source run is not changed")
+    check({"DONE_400", "summary_400.json", "final_400.pt", "config_400.json", "eval_400", "COPY_OK"} <= names
+          and not {"DONE", "final.pt", "eval.csv", "EVAL_DONE"} & names,
+          "the 400-step results are set aside (DONE_400, final_400.pt, eval_400/)")
+    check(os.path.exists(C.snapshot_path(dst, 400)) and "EVAL_S400_DONE" in names and "eval_s400.csv" in names,
+          "the old final.pt is the 400-step snapshot, its eval is that snapshot's eval")
+    check(PX.main(px) == 0, "running it again skips the copied run")
+    code = train_ablation.main(run_args(dst, 700), check_keys=lambda: False)
+    cfg = json.load(open(os.path.join(dst, "config.json")))
+    ep = read_rows(os.path.join(dst, "episodes.csv"))
+    snaps = [k for k, _ in C.list_snapshots(dst)]
+    check(code == 0 and len(cfg["resumes"]) == 1 and int(ep[-1]["global_step"]) >= 700
+          and [int(r["episode"]) for r in ep] == list(range(len(ep))),
+          "the trainer resumed from resume.pt (not a fresh start) and reached 700 steps (%d episodes)" % len(ep))
+    check(snaps == [300, 400, 500, 600], "snapshots 300 (from the first part), 400 (= old final.pt), 500, 600 (%s)" % snaps)
+
+
 def check_resume(C, train_ablation, root):
     print("\n[3e] training quit with q (or killed) continues where it stopped")
     import csv as _csv
@@ -951,6 +1032,8 @@ def main():
     check_enrage(C, train_ablation, evaluate, root)
     check_real_getscreen()
     check_resume(C, train_ablation, root)
+    check_snapshots(C, train_ablation, evaluate, root)
+    check_prepare_extension(C, train_ablation, evaluate, root)
     check_extend(C, train_ablation, evaluate, root)
 
     print("\n[4] evaluate every config + random baseline")

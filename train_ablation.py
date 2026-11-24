@@ -79,6 +79,11 @@ def build_parser():
     p.add_argument("--enrage-start-frac", type=float, default=0.31, help="boss HP fraction for those episodes")
     p.add_argument("--save-every", type=int, default=10, help="episodes between latest.pt saves")
     p.add_argument("--best-window", type=int, default=20)
+    p.add_argument("--snapshot-every", type=int, default=10000,
+                   help="save the policy (online nets) to snapshots/step_<k>k.pt every N env steps, at the "
+                        "first episode end past each multiple of N (0 = off). Steps >= --max-steps are skipped "
+                        "(that one is final.pt)")
+    p.add_argument("--snapshot-from", type=int, default=100000, help="first snapshot step")
     p.add_argument("--resume-every", type=int, default=20,
                    help="episodes between resume.pt saves (for a killed process; q / game errors always save). 0 = only on exit")
     p.add_argument("--fresh", action="store_true",
@@ -201,6 +206,14 @@ def main(argv=None, session_factory=None, check_keys=None):
         guard_state, rng = ck["guard"], ck["rng"]
         del ck, lp  # free the CPU copy of the replay buffer
         n = C.trim_episode_logs(run_dir, episode)
+        # snapshots past the resume point belong to the lost part of the run: drop them, they are
+        # saved again when this trajectory gets there
+        # (by the step it was saved at, not its name: step_200k can be saved after a resume point at 201k)
+        for k, path in C.list_snapshots(run_dir):
+            saved_at = torch.load(path, map_location="cpu", weights_only=False).get("extra", {}).get("global_step", k)
+            if saved_at > global_step:
+                os.remove(path)
+                print("removed %s (saved at step %d, past the resume point)" % (path, saved_at))
         print("resuming: episode %d, step %d, replay buffer %d%s" % (
             episode, global_step, len(buffer), ", dropped %d log rows of the unfinished episode" % n if n else ""))
     ep_log = C.CsvLogger(os.path.join(run_dir, "episodes.csv"), C.EPISODE_FIELDS)
@@ -319,6 +332,12 @@ def main(argv=None, session_factory=None, check_keys=None):
                     best_mean = mean_r
                     learner.save(os.path.join(run_dir, "best.pt"),
                                  dict(episode=episode, global_step=global_step, mean_return=mean_r))
+            if args.snapshot_every > 0:
+                k = (global_step // args.snapshot_every) * args.snapshot_every
+                sp = C.snapshot_path(run_dir, k)
+                if args.snapshot_from <= k < args.max_steps and not os.path.exists(sp):
+                    os.makedirs(os.path.dirname(sp), exist_ok=True)
+                    learner.save_policy(sp, dict(episode=episode, global_step=global_step))
             episode += 1
             # after episode += 1: if RunGuard stops the run here, this (complete) episode stays logged
             guard.check_episode(outcome, ep.steps)

@@ -32,6 +32,29 @@ CONFIGS = {
 DEFAULT_CONFIGS = ["dqn", "double", "double_per", "double_per_dueling"]
 
 
+# same as ablation_common.list_snapshots / snapshot_tag (not imported: --plan works without torch)
+def _step_label(k):
+    return "%dk" % (k // 1000) if k % 1000 == 0 else "%d" % k
+
+
+def snapshot_list(run_dir):
+    d = os.path.join(run_dir, "snapshots")
+    out = []
+    if os.path.isdir(d):
+        for name in os.listdir(d):
+            if name.startswith("step_") and name.endswith(".pt"):
+                s = name[5:-3]
+                try:
+                    out.append((int(s[:-1]) * 1000 if s.endswith("k") else int(s), os.path.join(d, name)))
+                except ValueError:
+                    pass
+    return sorted(out)
+
+
+def snapshot_tag(k_steps):
+    return "s" + _step_label(k_steps)
+
+
 def log(msg, root):
     line = "[%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
     print(line)
@@ -78,6 +101,11 @@ def main():
     p.add_argument("--eval-best", type=int, default=0, choices=[0, 1],
                    help="1 = after the final.pt eval also evaluate best.pt (eval_best.csv, EVAL_BEST_DONE); "
                         "finished runs without it get it on the next start")
+    p.add_argument("--eval-snapshots", type=int, default=0,
+                   help="K > 0: also evaluate the last K policy snapshots before the end (snapshots/step_<k>k.pt "
+                        "written by train_ablation.py --snapshot-every) -> eval_s<k>k.csv, EVAL_S<k>K_DONE; "
+                        "runs without snapshots (trained before they existed) are left as they are")
+    p.add_argument("--snapshot-episodes", type=int, default=10, help="episodes per snapshot eval")
     p.add_argument("--random-baseline", type=int, default=1, help="also evaluate a random agent once (1/0)")
     p.add_argument("--random-last", type=int, default=0, choices=[0, 1],
                    help="1 = put the random baseline eval at the END of the queue instead of first")
@@ -103,10 +131,21 @@ def main():
     if args.random_baseline:
         queue.insert(len(queue) if args.random_last else 0, ("random", None, 0))
 
+    def snapshots_to_eval(d):
+        """[(k_steps, path)]: the last --eval-snapshots snapshots of a finished run."""
+        if args.eval_snapshots <= 0 or not os.path.exists(os.path.join(d, "DONE")):
+            return []
+        return [(k, p) for k, p in snapshot_list(d) if k < args.max_steps][-args.eval_snapshots:]
+
+    def snap_done(d, k):
+        return os.path.exists(os.path.join(d, "EVAL_%s_DONE" % snapshot_tag(k).upper()))
+
     def run_done(name, seed):
         d = os.path.join(args.runs_root, name, "seed%d" % seed)
-        best = args.eval_best and name != "random"
-        return os.path.exists(os.path.join(d, "EVAL_DONE")) and (not best or os.path.exists(os.path.join(d, "EVAL_BEST_DONE")))
+        best = args.eval_best and name != "random" and os.path.exists(os.path.join(d, "best.pt"))
+        return (os.path.exists(os.path.join(d, "EVAL_DONE"))
+                and (not best or os.path.exists(os.path.join(d, "EVAL_BEST_DONE")))
+                and all(snap_done(d, k) for k, _ in snapshots_to_eval(d)))
 
     mism = speed_mismatches(queue, args.runs_root, args.game_speed)
     if args.plan:
@@ -117,7 +156,7 @@ def main():
             if run_done(name, seed):
                 state = "done"
             elif os.path.exists(os.path.join(d, "EVAL_DONE")):
-                state = "todo (best.pt eval)"
+                state = "todo (best.pt / snapshot evals)"
             else:
                 state = "todo"
             print("%2d/%d  %-22s seed %d  %s" % (i + 1, len(queue), name, seed, state))
@@ -161,15 +200,26 @@ def main():
             if code != 0:
                 log("stopping queue", args.runs_root)
                 return code
-        if args.eval_best and not os.path.exists(os.path.join(d, "EVAL_BEST_DONE")):
-            if not os.path.exists(os.path.join(d, "best.pt")):
-                log("no best.pt in %s: skipping its best.pt eval" % d, args.runs_root)
-                continue
+        if args.eval_best and not os.path.exists(os.path.join(d, "EVAL_BEST_DONE"))                 and not os.path.exists(os.path.join(d, "best.pt")):
+            log("no best.pt in %s: skipping its best.pt eval" % d, args.runs_root)
+        elif args.eval_best and not os.path.exists(os.path.join(d, "EVAL_BEST_DONE")):
             title("[%s %s seed%d] eval best.pt" % (pos, name, seed))
             code = run([py, "evaluate.py", "--run-dir", d, "--checkpoint", "best.pt", "--tag", "best",
                         "--episodes", str(args.eval_episodes),
                         "--game-speed", str(args.game_speed), "--expect-player-hp", str(args.expect_player_hp)],
                        args.runs_root, os.path.join(d, "EVAL_BEST_DONE"))
+            if code != 0:
+                log("stopping queue", args.runs_root)
+                return code
+        for k, path in snapshots_to_eval(d):
+            if snap_done(d, k):
+                continue
+            tag = snapshot_tag(k)
+            title("[%s %s seed%d] eval snapshot %s" % (pos, name, seed, tag))
+            code = run([py, "evaluate.py", "--run-dir", d, "--checkpoint", os.path.relpath(path, d), "--tag", tag,
+                        "--episodes", str(args.snapshot_episodes),
+                        "--game-speed", str(args.game_speed), "--expect-player-hp", str(args.expect_player_hp)],
+                       args.runs_root, os.path.join(d, "EVAL_%s_DONE" % tag.upper()))
             if code != 0:
                 log("stopping queue", args.runs_root)
                 return code

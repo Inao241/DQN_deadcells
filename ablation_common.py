@@ -271,6 +271,11 @@ class Learner:
             action_opt=self.action_opt.state_dict(), move_opt=self.move_opt.state_dict(),
             updates=self.updates, cfg=self.cfg, extra=extra or {}), path)
 
+    def save_policy(self, path, extra=None):
+        """Online nets only (snapshots/): enough for evaluate.py, ~1/3 the size of save()."""
+        torch.save(dict(action_net=self.action_net.state_dict(), move_net=self.move_net.state_dict(),
+                        updates=self.updates, cfg=self.cfg, extra=extra or {}), path)
+
     def full_state(self):
         """Everything needed to continue training exactly (resume.pt): nets, target nets,
         Adam state and the update counter."""
@@ -1043,6 +1048,42 @@ def write_json(path, obj):
 # hits are dropped from damage_events.csv, and it gets no row in episodes.csv.
 RESUME_FILE = "resume.pt"
 RESUME_INFO = "resume.json"  # small human-readable summary of resume.pt
+
+# Policy snapshots every --snapshot-every env steps (snapshots/step_110k.pt): evaluating several
+# late checkpoints instead of final.pt alone, so one unlucky snapshot does not decide a run's score.
+SNAPSHOT_DIR = "snapshots"
+
+
+def step_label(k_steps):
+    """110000 -> "110k", 250 -> "250" (exact, so small test steps do not collide)."""
+    return "%dk" % (k_steps // 1000) if k_steps % 1000 == 0 else "%d" % k_steps
+
+
+def parse_step_label(s):
+    return int(s[:-1]) * 1000 if s.endswith("k") else int(s)
+
+
+def snapshot_path(run_dir, k_steps):
+    return os.path.join(run_dir, SNAPSHOT_DIR, "step_%s.pt" % step_label(k_steps))
+
+
+def snapshot_tag(k_steps):
+    """evaluate.py --tag for a snapshot: s110k -> eval_s110k.csv, EVAL_S110K_DONE."""
+    return "s" + step_label(k_steps)
+
+
+def list_snapshots(run_dir):
+    """[(k_steps, path)] sorted by step."""
+    d = os.path.join(run_dir, SNAPSHOT_DIR)
+    out = []
+    if os.path.isdir(d):
+        for name in os.listdir(d):
+            if name.startswith("step_") and name.endswith(".pt"):
+                try:
+                    out.append((parse_step_label(name[5:-3]), os.path.join(d, name)))
+                except ValueError:
+                    pass
+    return sorted(out)
 # A run is only resumed if these are unchanged (display, RunGuard and device options may
 # change; so may --max-steps, e.g. to extend a run).
 RESUME_KEYS = ("double", "per", "dueling", "seed", "max_episode_steps", "batch_size", "gamma",

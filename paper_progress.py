@@ -32,10 +32,15 @@ def runs():
     """[(label, run dir, train steps or None for an eval-only run, evals, tag)] in RUN_paper.bat's order."""
     v = bat_vars()
     steps = int(v["MAX_STEPS"])
-    out = [("random baseline", os.path.join(HERE, v["RANDOM_DIR"]), None, [""])]
+    n_snap, snap_ep = int(v.get("SNAP_EVALS", 0)), int(v.get("SNAP_EPISODES", 10))
+    snap_tags = [("s%dk" % (k // 1000), snap_ep) for k in range(steps - n_snap * 10000, steps, 10000)]
+    out = [("random baseline", os.path.join(HERE, v["RANDOM_DIR"]), None, [("", 20)])]
     for s in v["ABL_SEEDS"].split():
         for c in v["ABL_CONFIGS"].split():
-            out.append(("%s seed%s" % (c, s), os.path.join(HERE, "runs_paper", c, "seed%s" % s), steps, ["", "best"]))
+            d = os.path.join(HERE, v.get("ABL_ROOT", "runs_paper"), c, "seed%s" % s)
+            # snapshot evals only for runs that have / will have snapshots (trained since 2026-11-24)
+            snaps = os.path.isdir(os.path.join(d, "snapshots")) or not os.path.exists(os.path.join(d, "DONE"))
+            out.append(("%s seed%s" % (c, s), d, steps, [("", 20), ("best", 20)] + (snap_tags if snaps else [])))
     return out
 
 
@@ -54,7 +59,8 @@ def eval_result(d, tag):
 
 
 def last_write(d):
-    names = ["episodes.csv", "eval.csv", "eval_best.csv"]
+    names = ["episodes.csv"] + [n for n in (os.listdir(d) if os.path.isdir(d) else [])
+                                if n.startswith("eval") and n.endswith(".csv")]
     ts = [os.path.getmtime(os.path.join(d, n)) for n in names if os.path.exists(os.path.join(d, n))]
     return max(ts) if ts else None
 
@@ -64,9 +70,9 @@ def run_info(label, d, steps, evals, rate):
     ep = rows(os.path.join(d, "episodes.csv"))
     done_train = steps is None or os.path.exists(os.path.join(d, "DONE"))
     at = int(ep[-1]["global_step"]) if ep else 0
-    ev = [eval_result(d, t) for t in evals]
+    ev = [eval_result(d, t) for t, _ in evals]
     left = 0.0 if done_train else (steps - at) / rate
-    left += sum(0.0 if ok else EVAL_MIN * (1 - n / 20.0) for _, n, ok in ev)
+    left += sum(0.0 if ok else EVAL_MIN * max(0, n_ep - n) / 20.0 for (_, n, ok), (_, n_ep) in zip(ev, evals))
     lw = last_write(d)
     stopped = None  # training wrote summary.json after its last episode = it has exited (q / game error)
     sp = os.path.join(d, "summary.json")
@@ -92,7 +98,7 @@ def run_info(label, d, steps, evals, rate):
     if stopped:
         recent = "stopped: %s; " % stopped + recent
     prog = "-" if steps is None else ("%6.1fk / %dk" % (at / 1000.0, steps // 1000))
-    evs = "  ".join(("%s%d/%d" % ((t or "final") + " ", w, n)) + ("" if ok else "…") for (w, n, ok), t in zip(ev, evals) if n)
+    evs = "  ".join(("%s%d/%d" % ((t or "final") + " ", w, n)) + ("" if ok else "…") for (w, n, ok), (t, _) in zip(ev, evals) if n)
     return [label, state, prog, evs, recent], left, running
 
 

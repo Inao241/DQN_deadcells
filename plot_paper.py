@@ -1,22 +1,42 @@
-"""Figures and a results table for the paper ablation (runs_paper/, RUN_paper.bat step 2).
+"""Figures and tables for the paper ablation (runs_paper/, RUN_paper.bat step 2).
 
-    python plot_paper.py                         # runs_paper -> results/
-    python plot_paper.py --root runs_paper --out results
+    python plot_paper.py                                        # runs_paper_180k (180k steps) -> results/
+    python plot_paper.py --root runs_paper --max-steps 150000   # the 150k archive
 
 Inputs per run dir <root>/<config>/seed<k>/:
-    episodes.csv    training episodes (epsilon-greedy)
-    eval.csv        20 greedy episodes with final.pt   (written by evaluate.py)
-    eval_best.csv   20 greedy episodes with best.pt    (evaluate.py --tag best)
-    DONE            training reached the step budget
+    episodes.csv     training episodes (epsilon-greedy; epsilon is 0.02 from ~50k steps on)
+    eval.csv         20 greedy episodes with final.pt          (evaluate.py)
+    eval_best.csv    20 greedy episodes with best.pt           (evaluate.py --tag best)
+    eval_s<k>k.csv   10 greedy episodes per policy snapshot    (runs trained since 2026-11-24)
+    DONE             training reached the step budget
 Random baseline: --random (default runs_tune/random_3x/seed0/eval.csv, 20 episodes, no training).
+Only finished seeds (DONE) are used; unfinished ones are listed as such.
 
-Only finished seeds (DONE) enter the curves and the table; unfinished ones are listed as such.
+Scores (one number per seed, a win rate in %):
+    late training   PRIMARY. Training win rate over the last 50k steps (--late-from, default
+                    --max-steps - 50000: 130k-180k).
+                    90-120 episodes per seed, an average over the whole late policy instead of one
+                    checkpoint, and every run has it.
+    final.pt        greedy eval of the last checkpoint (one snapshot: it can catch a drifting policy)
+    best.pt         greedy eval of the checkpoint with the best 20-episode training return
+    multi-ckpt      mean over checkpoints of their greedy eval win rate: the evaluated snapshots
+                    (150k, 160k, 170k at 180k steps) and final.pt, equal weight per checkpoint.
+                    Only runs with snapshots.
+Aggregation over seeds (Agarwal et al. 2021, "Deep RL at the Edge of the Statistical Precipice"):
+    IQM             interquartile mean = mean of the middle 50 % of the seeds (= the mean for n <= 3)
+    95 % CI         stratified percentile bootstrap: resample seeds with replacement within each config
+    P(X > Y)        probability of improvement: chance that a random seed of X beats a random seed
+                    of Y (ties count 1/2), with a bootstrap CI. 0.5 = no difference.
+With 2-4 seeds per config the bootstrap CIs are optimistic (a resample cannot be wider than the
+seeds themselves); read them as descriptive.
 
 Outputs in --out:
-    eval_winrate.png      greedy eval win rate per seed, final.pt and best.pt, mean bar
-    eval_boss_hp.png      boss HP left at the end of every eval episode (0 = win)
-    train_curves.png      training win rate / boss HP left vs env steps (rolling 50 episodes)
-    README.md             per-config table (mean over seeds, per-seed values) + the figures
+    summary.png       IQM + 95 % CI + seeds for each score
+    improvement.png   P(X > Y) for the component steps and DQN vs the full agent (primary score)
+    eval_boss_hp.png  boss HP left at the end of every eval episode (0 = win)
+    train_curves.png  training win rate / boss HP left vs env steps (rolling 50 episodes)
+    scores.csv        every per-seed score (table view of the figures)
+    README.md         tables + the figures
 """
 import argparse
 import csv
@@ -36,6 +56,14 @@ COLOR = {"dqn": "#2a78d6", "double": "#eb6834", "double_per": "#1baf7a",
          "double_per_dueling": "#eda100"}
 RANDOM_COLOR = "#8a8a85"
 INK, INK2, GRID = "#1f1f1e", "#5f5e58", "#e4e3de"
+SCORES = [("late", "Training win rate, last 50k steps (primary)"),
+          ("final", "Eval final.pt"),
+          ("best", "Eval best.pt"),
+          ("multi", "Eval multi-checkpoint")]
+# pairs for P(X > Y): each added component, and the plain agent vs the full one
+PAIRS = [("double", "dqn"), ("double_per", "double"), ("double_per_dueling", "double_per"),
+         ("double_per_dueling", "dqn")]
+N_BOOT = 5000
 
 
 def read(path):
@@ -52,66 +80,138 @@ def fnum(x):
         return float("nan")
 
 
-def load(root):
+def winrate(rows):
+    rows = [r for r in rows if r.get("outcome") in ("win", "loss")] or rows
+    return 100.0 * sum(int(fnum(r["win"]) == 1) for r in rows) / len(rows) if rows else float("nan")
+
+
+def load(root, late_from):
     data = {}  # config -> seed -> dict
     for cfg in CONFIGS:
         for d in sorted(glob.glob(os.path.join(root, cfg, "seed*"))):
             seed = int(os.path.basename(d)[4:])
-            data.setdefault(cfg, {})[seed] = {
-                "dir": d,
-                "done": os.path.exists(os.path.join(d, "DONE")),
-                "train": read(os.path.join(d, "episodes.csv")),
-                "final": read(os.path.join(d, "eval.csv")),
-                "best": read(os.path.join(d, "eval_best.csv")),
+            v = {"dir": d, "done": os.path.exists(os.path.join(d, "DONE")),
+                 "train": read(os.path.join(d, "episodes.csv")),
+                 "final": read(os.path.join(d, "eval.csv")),
+                 "best": read(os.path.join(d, "eval_best.csv")),
+                 "snaps": {}}
+            for p in glob.glob(os.path.join(d, "eval_s*.csv")):
+                tag = os.path.basename(p)[len("eval_"):-len(".csv")]
+                if os.path.exists(os.path.join(d, "EVAL_%s_DONE" % tag.upper())):
+                    v["snaps"][tag] = read(p)
+            late = [r for r in v["train"] if fnum(r["global_step"]) > late_from
+                    and r.get("outcome") in ("win", "loss") and fnum(r.get("boss_start_frac", 1)) >= 0.999]
+            v["score"] = {
+                "late": winrate(late) if late else float("nan"),
+                "final": winrate(v["final"]) if v["final"] else float("nan"),
+                "best": winrate(v["best"]) if v["best"] else float("nan"),
+                # equal weight per checkpoint: snapshots + final.pt
+                "multi": (float(np.mean([winrate(r) for r in v["snaps"].values()] + [winrate(v["final"])]))
+                          if v["snaps"] and v["final"] else float("nan")),
             }
+            v["n_late"] = len(late)
+            data.setdefault(cfg, {})[seed] = v
     return data
 
 
-def wins(rows):
-    return sum(int(fnum(r["win"]) == 1) for r in rows)
+def seeds_of(data, cfg, key):
+    """Per-seed scores of the finished seeds that have this score."""
+    return [v["score"][key] for s, v in sorted(data.get(cfg, {}).items())
+            if v["done"] and not np.isnan(v["score"][key])]
 
 
-def style(ax):
+def iqm(x):
+    x = np.sort(np.asarray(x, float))
+    n = len(x)
+    if n == 0:
+        return float("nan")
+    cut = int(np.floor(0.25 * n))
+    return float(x[cut:n - cut].mean())
+
+
+def boot_iqm(x, rng):
+    x = np.asarray(x, float)
+    if len(x) == 0:
+        return float("nan"), float("nan")
+    b = [iqm(x[rng.integers(0, len(x), len(x))]) for _ in range(N_BOOT)]
+    return float(np.percentile(b, 2.5)), float(np.percentile(b, 97.5))
+
+
+def poi(x, y):
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    return float(np.mean((x[:, None] > y[None, :]) + 0.5 * (x[:, None] == y[None, :])))
+
+
+def boot_poi(x, y, rng):
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    b = [poi(x[rng.integers(0, len(x), len(x))], y[rng.integers(0, len(y), len(y))]) for _ in range(N_BOOT)]
+    return float(np.percentile(b, 2.5)), float(np.percentile(b, 97.5))
+
+
+def style(ax, grid_axis="y"):
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
     for s in ("left", "bottom"):
         ax.spines[s].set_color(GRID)
     ax.tick_params(colors=INK2, labelsize=9, length=0)
-    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.grid(axis=grid_axis, color=GRID, lw=0.8)
     ax.set_axisbelow(True)
 
 
-def fig_eval_winrate(data, random_rows, out, plt):
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4.2), sharey=True)
-    rnd = wins(random_rows) / max(len(random_rows), 1) * 100 if random_rows else None
-    for ax, tag, title in ((axes[0], "final", "Final checkpoint (150k steps)"),
-                           (axes[1], "best", "Best checkpoint (best training window)")):
+def fig_summary(data, stats, rnd, out, plt):
+    keys = [(k, t) for k, t in SCORES if any(seeds_of(data, c, k) for c in CONFIGS)]
+    fig, axes = plt.subplots(1, len(keys), figsize=(4.1 * len(keys), 4.6), sharey=True)
+    axes = np.atleast_1d(axes)
+    for ax, (key, title) in zip(axes, keys):
         style(ax)
         ticks = []
         for i, cfg in enumerate(CONFIGS):
-            seeds = {s: v for s, v in data.get(cfg, {}).items() if v["done"] and v[tag]}
-            vals = [wins(v[tag]) / len(v[tag]) * 100 for v in seeds.values()]
-            ticks.append(TICK[cfg] + (f"\nmean {np.mean(vals):.0f}%" if vals else ""))
-            if vals:
-                m = float(np.mean(vals))
-                ax.bar(i, m, width=0.6, color=COLOR[cfg], alpha=0.35, zorder=1)
-                xs = i + np.linspace(-0.12, 0.12, len(vals)) if len(vals) > 1 else [i]
-                ax.scatter(xs, vals, s=46, color=COLOR[cfg], edgecolor="white", lw=1.5, zorder=3)
-                for x, (s, v) in zip(xs, zip(seeds, vals)):
-                    ax.text(x + 0.07, v, f"s{s}", fontsize=7, color=INK2, va="center")
-        if rnd is not None:
-            ax.axhline(rnd, color=RANDOM_COLOR, lw=1.5, ls="--", zorder=2)
-            ax.text(len(CONFIGS) - 0.5, rnd + 1.5, f"random {rnd:.0f}%", ha="right", va="bottom",
+            vals = seeds_of(data, cfg, key)
+            m, lo, hi = stats[cfg][key]
+            ticks.append(TICK[cfg] + ("\nIQM %.0f%% (n=%d)" % (m, len(vals)) if vals else "\n(no runs)"))
+            if not vals:
+                continue
+            ax.plot([i, i], [lo, hi], color=COLOR[cfg], lw=2.5, alpha=0.55, solid_capstyle="round", zorder=2)
+            ax.plot([i - 0.22, i + 0.22], [m, m], color=INK, lw=2, zorder=4)
+            xs = i + (np.linspace(-0.12, 0.12, len(vals)) if len(vals) > 1 else np.zeros(1))
+            ax.scatter(xs, vals, s=44, color=COLOR[cfg], edgecolor="white", lw=1.5, zorder=3)
+        if rnd is not None and key != "late":
+            ax.axhline(rnd, color=RANDOM_COLOR, lw=1.5, ls="--", zorder=1)
+            ax.text(len(CONFIGS) - 0.5, rnd + 1.5, "random %.0f%%" % rnd, ha="right", va="bottom",
                     fontsize=8, color=INK2)
         ax.set_xticks(range(len(CONFIGS)))
-        ax.set_xticklabels(ticks, fontsize=9, color=INK)
+        ax.set_xticklabels(ticks, fontsize=8, color=INK)
         ax.set_title(title, fontsize=10, color=INK, loc="left")
-        ax.set_ylim(-3, 110)
-    axes[0].set_ylabel("Eval win rate (%) — 20 greedy fights per seed", fontsize=9, color=INK2)
-    fig.suptitle("Greedy evaluation vs The Concierge: bar = mean over seeds, dots = seeds",
+        ax.set_ylim(-3, 103)
+    axes[0].set_ylabel("Win rate (%) per seed", fontsize=9, color=INK2)
+    fig.suptitle("Black bar = IQM over seeds, colored bar = 95% stratified bootstrap CI, dots = seeds",
                  fontsize=11, color=INK, x=0.01, ha="left")
     fig.tight_layout()
-    fig.savefig(os.path.join(out, "eval_winrate.png"), dpi=150)
+    fig.savefig(os.path.join(out, "summary.png"), dpi=150)
+    plt.close(fig)
+
+
+def fig_improvement(rows, out, plt):
+    if not rows:
+        return
+    fig, ax = plt.subplots(figsize=(9, 0.65 * len(rows) + 1.4))
+    style(ax, grid_axis="x")
+    for i, r in enumerate(rows):
+        y = len(rows) - 1 - i
+        ax.plot([r["lo"], r["hi"]], [y, y], color=COLOR[r["x"]], lw=3, alpha=0.6, solid_capstyle="round")
+        ax.scatter([r["p"]], [y], s=60, color=COLOR[r["x"]], edgecolor="white", lw=1.5, zorder=3)
+        ax.text(1.02, y, "%.2f [%.2f, %.2f]" % (r["p"], r["lo"], r["hi"]), va="center", fontsize=8, color=INK2,
+                transform=ax.get_yaxis_transform())
+    ax.axvline(0.5, color=INK2, lw=1, ls="--")
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels(["P(%s > %s)  n=%d vs %d" % (LABEL[r["x"]], LABEL[r["y"]], r["nx"], r["ny"])
+                        for r in reversed(rows)], fontsize=9, color=INK)
+    ax.set_xlim(0, 1)
+    ax.set_xlabel("Probability of improvement on the primary score (0.5 = no difference)", fontsize=9, color=INK2)
+    ax.set_title("Does the added component help? (late training win rate, 95% bootstrap CI)",
+                 fontsize=10, color=INK, loc="left")
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, "improvement.png"), dpi=150)
     plt.close(fig)
 
 
@@ -153,17 +253,16 @@ def rolling_on_grid(rows, key, grid, window=50):
     if len(vals) < window:
         return None
     roll = np.convolve(vals, np.ones(window) / window, mode="valid")
-    st = steps[window - 1:]
-    y = np.interp(grid, st, roll, left=np.nan, right=np.nan)
-    return y
+    return np.interp(grid, steps[window - 1:], roll, left=np.nan, right=np.nan)
 
 
-def fig_train(data, out, plt):
-    grid = np.linspace(0, 150000, 301)
+def fig_train(data, late_from, max_steps, out, plt):
+    grid = np.linspace(0, max_steps, 301)
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
     for ax, key, ylabel in ((axes[0], "win", "Training win rate (%)"),
                             (axes[1], "boss_left", "Boss HP left at episode end (%)")):
         style(ax)
+        ax.axvspan(late_from / 1000, max_steps / 1000, color=GRID, alpha=0.45, lw=0, zorder=0)
         for cfg in CONFIGS:
             ys = []
             for v in data.get(cfg, {}).values():
@@ -174,16 +273,15 @@ def fig_train(data, out, plt):
                     ax.plot(grid / 1000, y, color=COLOR[cfg], lw=0.8, alpha=0.3)
                     ys.append(y)
             if ys:
-                with np.errstate(all="ignore"), warnings.catch_warnings():
+                with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
                     m = np.nanmean(np.vstack(ys), axis=0)
-                n = len(ys)
-                ax.plot(grid / 1000, m, color=COLOR[cfg], lw=2, label=f"{LABEL[cfg]} (n={n})")
+                ax.plot(grid / 1000, m, color=COLOR[cfg], lw=2, label="%s (n=%d)" % (LABEL[cfg], len(ys)))
         ax.set_xlabel("Env steps (k)", fontsize=9, color=INK2)
         ax.set_ylabel(ylabel, fontsize=9, color=INK2)
-        ax.set_xlim(0, 150)
-    axes[0].set_ylim(-2, 102)
-    axes[1].set_ylim(-2, 102)
+        ax.set_xlim(0, max_steps / 1000)
+        ax.set_ylim(-2, 102)
+    axes[0].text(late_from / 1000 + 1, 99, "primary\nscore window", fontsize=8, color=INK2, va="top")
     axes[0].legend(frameon=False, fontsize=8, loc="upper left")
     fig.suptitle("Training (epsilon-greedy), rolling mean of 50 episodes; thick = mean over seeds, thin = seeds",
                  fontsize=11, color=INK, x=0.01, ha="left")
@@ -192,58 +290,85 @@ def fig_train(data, out, plt):
     plt.close(fig)
 
 
-def mean_sd(vals):
-    if not vals:
-        return "–"
-    if len(vals) == 1:
-        return f"{vals[0]:.0f}"
-    return f"{np.mean(vals):.0f} ± {np.std(vals, ddof=1):.0f}"
+def fmt_ci(m, lo, hi):
+    return "–" if np.isnan(m) else "%.0f [%.0f, %.0f]" % (m, lo, hi)
 
 
-def write_table(data, random_rows, out, root, random_path):
-    lines = [f"# Ablation results ({root})", "",
-             "Setting: 3x game speed, 150k env steps, race reward (lambda 0.25, win bonus 50), "
-             "replay capacity 30000, train every 2 steps, no enrage curriculum. "
-             "Eval = 20 greedy full fights per seed and checkpoint.", "",
-             "| Config | Seeds done | Final win % (mean ± sd) | Best win % (mean ± sd) | Final wins per seed | Best wins per seed | Median win time final (s) |",
-             "|---|---|---|---|---|---|---|"]
+def write_outputs(data, stats, pairs, random_rows, args, out):
+    with open(os.path.join(out, "scores.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["config", "seed", "done", "late_train_winrate", "late_train_episodes", "final_eval_winrate",
+                    "best_eval_winrate", "multi_ckpt_eval_winrate", "snapshots_evaluated"])
+        num = lambda x: "" if np.isnan(x) else "%.1f" % x
+        for cfg in CONFIGS:
+            for s, v in sorted(data.get(cfg, {}).items()):
+                sc = v["score"]
+                w.writerow([cfg, s, int(v["done"]), num(sc["late"]), v["n_late"], num(sc["final"]),
+                            num(sc["best"]), num(sc["multi"]), " ".join(sorted(v["snaps"]))])
+
+    def per_seed(cfg, k):
+        return ", ".join("s%d %.0f" % (s, v["score"][k]) for s, v in sorted(data.get(cfg, {}).items())
+                         if v["done"] and not np.isnan(v["score"][k])) or "–"
+
+    L = ["# Ablation results (%s)" % args.root.replace(os.sep, "/"), "",
+         "Setting: 3x game speed, %dk env steps, race reward (lambda 0.25, win bonus 50), replay capacity 30000, "
+         "train every 2 steps, no enrage curriculum. Only finished seeds." % (args.max_steps // 1000), "",
+         "**Primary score: training win rate over the last 50k steps** (episodes after %dk steps; epsilon is 0.02 "
+         "there, 90-120 full fights per seed). It averages the late policy instead of one checkpoint, and every run "
+         "has it. Eval scores: 20 greedy fights per checkpoint (final.pt, best.pt); multi-checkpoint = mean over "
+         "the evaluated policy snapshots (10 fights each; the 150k one of a run continued from 150k reuses its "
+         "20-fight final.pt eval) and final.pt, only for runs with snapshots."
+         % (args.late_from // 1000), "",
+         "Over seeds: IQM (interquartile mean; equals the mean for n <= 3) with a 95% stratified bootstrap CI "
+         "(Agarwal et al. 2021). With 2-4 seeds the CIs are optimistic; read them as descriptive.", "",
+         "| Config | Seeds | Late training (primary) | final.pt eval | best.pt eval | Multi-ckpt eval |",
+         "|---|---|---|---|---|---|"]
     if random_rows:
-        w = wins(random_rows)
-        lines.append(f"| Random | – | {w / len(random_rows) * 100:.0f} | – | {w}/{len(random_rows)} | – | – |")
+        L.append("| Random | 1 | – | %.0f | – | – |" % winrate(random_rows))
+    for cfg in CONFIGS:
+        n = len(seeds_of(data, cfg, "late"))
+        L.append("| %s | %d | %s |" % (LABEL[cfg], n, " | ".join(fmt_ci(*stats[cfg][k]) for k, _ in SCORES)))
+    L += ["", "Per seed (win rate %):", "", "| Config | Late training | final.pt | best.pt | Multi-ckpt |",
+          "|---|---|---|---|---|"]
+    for cfg in CONFIGS:
+        L.append("| %s | %s |" % (LABEL[cfg], " | ".join(per_seed(cfg, k) for k, _ in SCORES)))
+    L += ["", "## Probability of improvement (primary score)", "",
+          "P(X > Y): chance that a random seed of X has a higher score than a random seed of Y (ties 1/2), "
+          "95% bootstrap CI. 0.5 = no difference; a CI that contains 0.5 means the seeds cannot tell them apart.", "",
+          "| X | Y | Seeds | P(X > Y) | 95% CI |", "|---|---|---|---|---|"]
+    for r in pairs:
+        L.append("| %s | %s | %d vs %d | %.2f | [%.2f, %.2f] |" % (LABEL[r["x"]], LABEL[r["y"]], r["nx"], r["ny"],
+                                                                 r["p"], r["lo"], r["hi"]))
     status = []
     for cfg in CONFIGS:
-        seeds = data.get(cfg, {})
-        done = {s: v for s, v in sorted(seeds.items()) if v["done"] and v["final"]}
-        fin = [wins(v["final"]) / len(v["final"]) * 100 for v in done.values()]
-        bst = [wins(v["best"]) / len(v["best"]) * 100 for v in done.values() if v["best"]]
-        fps = ", ".join(f"s{s}: {wins(v['final'])}/{len(v['final'])}" for s, v in done.items())
-        bps = ", ".join(f"s{s}: {wins(v['best'])}/{len(v['best'])}" for s, v in done.items() if v["best"])
-        durs = [fnum(r["duration_s"]) for v in done.values() for r in v["final"] if int(fnum(r["win"])) == 1]
-        med = f"{np.median(durs):.0f}" if durs else "–"
-        lines.append(f"| {LABEL[cfg]} | {len(done)} | {mean_sd(fin)} | {mean_sd(bst)} | {fps} | {bps} | {med} |")
-        for s, v in sorted(seeds.items()):
+        for s, v in sorted(data.get(cfg, {}).items()):
             if not v["done"]:
                 last = v["train"][-1]["global_step"] if v["train"] else 0
-                status.append(f"- {LABEL[cfg]} seed {s}: training not finished ({int(fnum(last)) / 1000:.1f}k / 150k steps), not in the table")
+                status.append("- %s seed %d: training not finished (%.1fk steps), not included"
+                              % (LABEL[cfg], s, fnum(last) / 1000))
     if status:
-        lines += ["", "Unfinished runs:", ""] + status
-    lines += ["", "Win time is wall-clock seconds at 3x game speed.", "",
-              "## Greedy eval win rate", "", "![eval win rate](eval_winrate.png)", "",
-              "## Boss HP left per eval episode", "", "![eval boss hp](eval_boss_hp.png)", "",
-              "## Training curves", "", "![training curves](train_curves.png)", "",
-              "Regenerate: `python plot_paper.py --root %s --random %s --out %s`" % (
-                  root.replace(os.sep, "/"), random_path.replace(os.sep, "/"), out.replace(os.sep, "/")), ""]
+        L += ["", "Unfinished runs:", ""] + status
+    L += ["", "## Figures", "", "![summary](summary.png)", "", "![probability of improvement](improvement.png)", "",
+          "![eval boss hp](eval_boss_hp.png)", "", "![training curves](train_curves.png)", "",
+          "Per-seed scores: [scores.csv](scores.csv). Regenerate: `python plot_paper.py --root %s --random %s --out %s`"
+          % (args.root.replace(os.sep, "/"), args.random.replace(os.sep, "/"), out.replace(os.sep, "/")), ""]
+    text = "\n".join(L)
     with open(os.path.join(out, "README.md"), "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
-    return "\n".join(lines)
+        f.write(text)
+    return text
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--root", default="runs_paper")
+    p.add_argument("--root", default="runs_paper_180k")
     p.add_argument("--random", default=os.path.join("runs_tune", "random_3x", "seed0", "eval.csv"))
     p.add_argument("--out", default="results")
+    p.add_argument("--max-steps", type=int, default=180000, help="training budget of the runs")
+    p.add_argument("--late-from", type=int, default=None,
+                   help="primary score: training episodes after this step (default: --max-steps - 50000)")
     a = p.parse_args(argv)
+    if a.late_from is None:
+        a.late_from = a.max_steps - 50000
 
     import matplotlib
     matplotlib.use("Agg")
@@ -251,12 +376,30 @@ def main(argv=None):
     plt.rcParams["font.family"] = "DejaVu Sans"
 
     os.makedirs(a.out, exist_ok=True)
-    data = load(a.root)
+    for old in ("eval_winrate.png",):  # replaced by summary.png
+        if os.path.exists(os.path.join(a.out, old)):
+            os.remove(os.path.join(a.out, old))
+    data = load(a.root, a.late_from)
     random_rows = read(a.random)
-    fig_eval_winrate(data, random_rows, a.out, plt)
+    rnd = winrate(random_rows) if random_rows else None
+    rng = np.random.default_rng(0)
+    stats = {}
+    for cfg in CONFIGS:
+        stats[cfg] = {}
+        for key, _ in SCORES:
+            x = seeds_of(data, cfg, key)
+            stats[cfg][key] = (iqm(x),) + boot_iqm(x, rng)
+    pairs = []
+    for x, y in PAIRS:
+        sx, sy = seeds_of(data, x, "late"), seeds_of(data, y, "late")
+        if sx and sy:
+            lo, hi = boot_poi(sx, sy, rng)
+            pairs.append(dict(x=x, y=y, nx=len(sx), ny=len(sy), p=poi(sx, sy), lo=lo, hi=hi))
+    fig_summary(data, stats, rnd, a.out, plt)
+    fig_improvement(pairs, a.out, plt)
     fig_eval_boss_hp(data, random_rows, a.out, plt)
-    fig_train(data, a.out, plt)
-    print(write_table(data, random_rows, a.out, a.root, a.random))
+    fig_train(data, a.late_from, a.max_steps, a.out, plt)
+    print(write_outputs(data, stats, pairs, random_rows, a, a.out))
 
 
 if __name__ == "__main__":
