@@ -25,6 +25,7 @@ CONFIGS = {
     # name:                (double, per, dueling)
     "dqn":                 (0, 0, 0),
     "double":              (1, 0, 0),
+    "dqn_per":             (0, 1, 0),   # 2026-11-28: with dqn/double/double_per a 2x2 Double x PER design
     "double_per":          (1, 1, 0),
     "double_dueling":      (1, 0, 1),
     "double_per_dueling":  (1, 1, 1),

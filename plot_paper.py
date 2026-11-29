@@ -33,6 +33,8 @@ seeds themselves); read them as descriptive.
 Outputs in --out:
     summary.png       IQM + 95 % CI + seeds for each score
     improvement.png   P(X > Y) for the component steps and DQN vs the full agent (primary score)
+    factorial.png     Double x PER interaction plot (only once dqn, dqn_per, double, double_per all have
+                      finished seeds; README.md then also gets the main effects and the interaction)
     eval_boss_hp.png  boss HP left at the end of every eval episode (0 = win)
     train_curves.png  training win rate / boss HP left vs env steps (rolling 50 episodes)
     scores.csv        every per-seed score (table view of the figures)
@@ -46,23 +48,28 @@ import warnings
 
 import numpy as np
 
-CONFIGS = ["dqn", "double", "double_per", "double_per_dueling"]
-LABEL = {"dqn": "DQN", "double": "Double", "double_per": "Double+PER",
+# dqn_per (2026-11-28): DQN + PER without Double, so dqn / dqn_per / double / double_per form a
+# 2x2 Double x PER design (see factorial()). Configs without finished runs are left out of the figures.
+CONFIGS = ["dqn", "dqn_per", "double", "double_per", "double_per_dueling"]
+LABEL = {"dqn": "DQN", "dqn_per": "DQN+PER", "double": "Double", "double_per": "Double+PER",
          "double_per_dueling": "Double+PER+Dueling"}
-TICK = {"dqn": "DQN", "double": "Double", "double_per": "Double\n+PER",
+TICK = {"dqn": "DQN", "dqn_per": "DQN\n+PER", "double": "Double", "double_per": "Double\n+PER",
         "double_per_dueling": "Double\n+PER+Dueling"}
-# categorical slots 1-4 in fixed order (dataviz reference palette, light mode)
+# categorical slots 1-5 (dataviz reference palette, light mode); the first four keep their old colors
 COLOR = {"dqn": "#2a78d6", "double": "#eb6834", "double_per": "#1baf7a",
-         "double_per_dueling": "#eda100"}
+         "double_per_dueling": "#eda100", "dqn_per": "#8a5cd1"}
 RANDOM_COLOR = "#8a8a85"
 INK, INK2, GRID = "#1f1f1e", "#5f5e58", "#e4e3de"
 SCORES = [("late", "Training win rate, last 50k steps (primary)"),
           ("final", "Eval final.pt"),
           ("best", "Eval best.pt"),
           ("multi", "Eval multi-checkpoint")]
-# pairs for P(X > Y): each added component, and the plain agent vs the full one
+# pairs for P(X > Y): each added component, and the plain agent vs the full one; the dqn_per pairs
+# add PER without Double and Double on top of PER (skipped while dqn_per has no finished seeds)
 PAIRS = [("double", "dqn"), ("double_per", "double"), ("double_per_dueling", "double_per"),
-         ("double_per_dueling", "dqn")]
+         ("double_per_dueling", "dqn"), ("dqn_per", "dqn"), ("double_per", "dqn_per")]
+# 2x2 Double x PER: (double, per) -> config
+CELLS = {(0, 0): "dqn", (0, 1): "dqn_per", (1, 0): "double", (1, 1): "double_per"}
 N_BOOT = 5000
 
 
@@ -120,6 +127,11 @@ def seeds_of(data, cfg, key):
             if v["done"] and not np.isnan(v["score"][key])]
 
 
+def active(data):
+    """CONFIGS that have at least one finished seed, in CONFIGS order."""
+    return [c for c in CONFIGS if any(v["done"] for v in data.get(c, {}).values())]
+
+
 def iqm(x):
     x = np.sort(np.asarray(x, float))
     n = len(x)
@@ -148,6 +160,84 @@ def boot_poi(x, y, rng):
     return float(np.percentile(b, 2.5)), float(np.percentile(b, 97.5))
 
 
+def factorial(data, rng):
+    """2x2 Double x PER on the primary score, or None until all four cells have finished seeds.
+
+    Effects are differences of cell means in percentage points: a main effect is the mean of its
+    two simple effects (one per level of the other factor), the interaction is (PER effect with
+    Double) - (PER effect without Double). P(improvement) of a factor is the mean of the two
+    within-level P(X > Y), so seeds are only compared at the same level of the other factor.
+    95% CIs: stratified bootstrap (seeds resampled within each cell)."""
+    x = {k: np.asarray(seeds_of(data, c, "late"), float) for k, c in CELLS.items()}
+    if any(len(v) == 0 for v in x.values()):
+        return None
+
+    def effects(m):
+        return {"double": ((m[1, 0] - m[0, 0]) + (m[1, 1] - m[0, 1])) / 2,
+                "per": ((m[0, 1] - m[0, 0]) + (m[1, 1] - m[1, 0])) / 2,
+                "inter": (m[1, 1] - m[1, 0]) - (m[0, 1] - m[0, 0])}
+
+    def probs(v):
+        return {"double": (poi(v[1, 0], v[0, 0]) + poi(v[1, 1], v[0, 1])) / 2,
+                "per": (poi(v[0, 1], v[0, 0]) + poi(v[1, 1], v[1, 0])) / 2}
+
+    est = effects({k: v.mean() for k, v in x.items()})
+    pr = probs(x)
+    be, bp = [], []
+    for _ in range(N_BOOT):
+        r = {k: v[rng.integers(0, len(v), len(v))] for k, v in x.items()}
+        be.append(effects({k: v.mean() for k, v in r.items()}))
+        bp.append(probs(r))
+
+    def ci(bs, k):
+        vals = [b[k] for b in bs]
+        return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+
+    rows = []
+    for k, name in (("double", "Double (main effect)"), ("per", "PER (main effect)"),
+                    ("inter", "Double x PER interaction")):
+        rows.append(dict(key=k, name=name, d=float(est[k]), d_ci=ci(be, k),
+                         p=pr.get(k), p_ci=ci(bp, k) if k in pr else None))
+    cells = {}
+    for k, v in x.items():
+        b = [v[rng.integers(0, len(v), len(v))].mean() for _ in range(N_BOOT)]
+        cells[k] = (float(v.mean()), float(np.percentile(b, 2.5)), float(np.percentile(b, 97.5)), len(v))
+    return dict(rows=rows, cells=cells)
+
+
+def fig_factorial(fac, out, plt):
+    """Interaction plot: cell mean (+ 95% CI) of the primary score, PER off/on, one line per Double level."""
+    path = os.path.join(out, "factorial.png")
+    if fac is None:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    fig, ax = plt.subplots(figsize=(6.2, 4.2))
+    style(ax)
+    for dbl, ls in ((0, "-"), (1, "--")):
+        xs = np.array([0.0, 1.0]) + (0.03 if dbl else -0.03)
+        ms = [fac["cells"][(dbl, per)][0] for per in (0, 1)]
+        ax.plot(xs, ms, color=INK2, lw=1.2, ls=ls, zorder=2, label="Double " + ("on" if dbl else "off"))
+        for x, per in zip(xs, (0, 1)):
+            m, lo, hi, n = fac["cells"][(dbl, per)]
+            c = COLOR[CELLS[(dbl, per)]]
+            ax.plot([x, x], [lo, hi], color=c, lw=2.5, alpha=0.55, solid_capstyle="round", zorder=3)
+            ax.scatter([x], [m], s=60, color=c, edgecolor="white", lw=1.5, zorder=4)
+            ax.text(x + 0.06, m, "%s %.0f%% (n=%d)" % (LABEL[CELLS[(dbl, per)]], m, n), fontsize=8,
+                    color=INK, va="center")
+    ax.set_xticks([0, 1])
+    ax.set_xticklabels(["PER off", "PER on"], fontsize=9, color=INK)
+    ax.set_xlim(-0.3, 1.75)
+    ax.set_ylim(-3, 103)
+    ax.set_ylabel("Late training win rate (%), mean over seeds", fontsize=9, color=INK2)
+    ax.legend(frameon=False, fontsize=8, loc="lower right")
+    ax.set_title("Double x PER: cell mean + 95% bootstrap CI (parallel lines = no interaction)",
+                 fontsize=9, color=INK, loc="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def style(ax, grid_axis="y"):
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
@@ -159,13 +249,14 @@ def style(ax, grid_axis="y"):
 
 
 def fig_summary(data, stats, rnd, out, plt):
-    keys = [(k, t) for k, t in SCORES if any(seeds_of(data, c, k) for c in CONFIGS)]
-    fig, axes = plt.subplots(1, len(keys), figsize=(4.1 * len(keys), 4.6), sharey=True)
+    cfgs = active(data)
+    keys = [(k, t) for k, t in SCORES if any(seeds_of(data, c, k) for c in cfgs)]
+    fig, axes = plt.subplots(1, len(keys), figsize=((0.8 * len(cfgs) + 0.9) * len(keys), 4.6), sharey=True)
     axes = np.atleast_1d(axes)
     for ax, (key, title) in zip(axes, keys):
         style(ax)
         ticks = []
-        for i, cfg in enumerate(CONFIGS):
+        for i, cfg in enumerate(cfgs):
             vals = seeds_of(data, cfg, key)
             m, lo, hi = stats[cfg][key]
             ticks.append(TICK[cfg] + ("\nIQM %.0f%% (n=%d)" % (m, len(vals)) if vals else "\n(no runs)"))
@@ -177,9 +268,9 @@ def fig_summary(data, stats, rnd, out, plt):
             ax.scatter(xs, vals, s=44, color=COLOR[cfg], edgecolor="white", lw=1.5, zorder=3)
         if rnd is not None and key != "late":
             ax.axhline(rnd, color=RANDOM_COLOR, lw=1.5, ls="--", zorder=1)
-            ax.text(len(CONFIGS) - 0.5, rnd + 1.5, "random %.0f%%" % rnd, ha="right", va="bottom",
+            ax.text(len(cfgs) - 0.5, rnd + 1.5, "random %.0f%%" % rnd, ha="right", va="bottom",
                     fontsize=8, color=INK2)
-        ax.set_xticks(range(len(CONFIGS)))
+        ax.set_xticks(range(len(cfgs)))
         ax.set_xticklabels(ticks, fontsize=8, color=INK)
         ax.set_title(title, fontsize=10, color=INK, loc="left")
         ax.set_ylim(-3, 103)
@@ -221,7 +312,7 @@ def fig_eval_boss_hp(data, random_rows, out, plt):
     for ax, tag, title in ((axes[0], "final", "Final checkpoint"), (axes[1], "best", "Best checkpoint")):
         style(ax)
         cols = groups + [(cfg, [r for v in data.get(cfg, {}).values() if v["done"] for r in v[tag]])
-                         for cfg in CONFIGS]
+                         for cfg in active(data)]
         rng = np.random.default_rng(0)
         for i, (name, rows) in enumerate(cols):
             ys = [fnum(r["boss_hp_frac_end"]) * 100 if int(fnum(r["win"])) != 1 else 0.0 for r in rows]
@@ -263,7 +354,7 @@ def fig_train(data, late_from, max_steps, out, plt):
                             (axes[1], "boss_left", "Boss HP left at episode end (%)")):
         style(ax)
         ax.axvspan(late_from / 1000, max_steps / 1000, color=GRID, alpha=0.45, lw=0, zorder=0)
-        for cfg in CONFIGS:
+        for cfg in active(data):
             ys = []
             for v in data.get(cfg, {}).values():
                 if not v["done"]:
@@ -294,7 +385,7 @@ def fmt_ci(m, lo, hi):
     return "–" if np.isnan(m) else "%.0f [%.0f, %.0f]" % (m, lo, hi)
 
 
-def write_outputs(data, stats, pairs, random_rows, args, out):
+def write_outputs(data, stats, pairs, fac, random_rows, args, out):
     with open(os.path.join(out, "scores.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["config", "seed", "done", "late_train_winrate", "late_train_episodes", "final_eval_winrate",
@@ -325,12 +416,12 @@ def write_outputs(data, stats, pairs, random_rows, args, out):
          "|---|---|---|---|---|---|"]
     if random_rows:
         L.append("| Random | 1 | – | %.0f | – | – |" % winrate(random_rows))
-    for cfg in CONFIGS:
+    for cfg in active(data):
         n = len(seeds_of(data, cfg, "late"))
         L.append("| %s | %d | %s |" % (LABEL[cfg], n, " | ".join(fmt_ci(*stats[cfg][k]) for k, _ in SCORES)))
     L += ["", "Per seed (win rate %):", "", "| Config | Late training | final.pt | best.pt | Multi-ckpt |",
           "|---|---|---|---|---|"]
-    for cfg in CONFIGS:
+    for cfg in active(data):
         L.append("| %s | %s |" % (LABEL[cfg], " | ".join(per_seed(cfg, k) for k, _ in SCORES)))
     L += ["", "## Probability of improvement (primary score)", "",
           "P(X > Y): chance that a random seed of X has a higher score than a random seed of Y (ties 1/2), "
@@ -339,6 +430,23 @@ def write_outputs(data, stats, pairs, random_rows, args, out):
     for r in pairs:
         L.append("| %s | %s | %d vs %d | %.2f | [%.2f, %.2f] |" % (LABEL[r["x"]], LABEL[r["y"]], r["nx"], r["ny"],
                                                                  r["p"], r["lo"], r["hi"]))
+    if fac is not None:
+        c = fac["cells"]
+        L += ["", "## Double x PER (2x2, primary score)", "",
+              "DQN, DQN+PER, Double and Double+PER form a 2x2 design. A main effect is the mean of its two simple "
+              "effects (one per level of the other factor), in percentage points of the late training win rate; "
+              "P(improvement) is the mean of the two within-level P(X > Y). Each main effect therefore uses every "
+              "seed of the four cells. 95% CIs: stratified bootstrap.", "",
+              "| | PER off | PER on |", "|---|---|---|",
+              "| Double off | DQN %.0f (n=%d) | DQN+PER %.0f (n=%d) |"
+              % (c[0, 0][0], c[0, 0][3], c[0, 1][0], c[0, 1][3]),
+              "| Double on | Double %.0f (n=%d) | Double+PER %.0f (n=%d) |"
+              % (c[1, 0][0], c[1, 0][3], c[1, 1][0], c[1, 1][3]),
+              "", "Cell values: mean over seeds (win rate %).", "",
+              "| Effect | Δ win rate (pp) | 95% CI | P(improvement) | 95% CI |", "|---|---|---|---|---|"]
+        for r in fac["rows"]:
+            pp = ("%.2f" % r["p"], "[%.2f, %.2f]" % r["p_ci"]) if r["p"] is not None else ("–", "–")
+            L.append("| %s | %+.1f | [%+.1f, %+.1f] | %s | %s |" % ((r["name"], r["d"]) + r["d_ci"] + pp))
     status = []
     for cfg in CONFIGS:
         for s, v in sorted(data.get(cfg, {}).items()):
@@ -349,8 +457,10 @@ def write_outputs(data, stats, pairs, random_rows, args, out):
     if status:
         L += ["", "Unfinished runs:", ""] + status
     L += ["", "## Figures", "", "![summary](summary.png)", "", "![probability of improvement](improvement.png)", "",
-          "![eval boss hp](eval_boss_hp.png)", "", "![training curves](train_curves.png)", "",
-          "Per-seed scores: [scores.csv](scores.csv). Regenerate: `python plot_paper.py --root %s --random %s --out %s`"
+          "![eval boss hp](eval_boss_hp.png)", "", "![training curves](train_curves.png)", ""]
+    if fac is not None:
+        L += ["![double x per](factorial.png)", ""]
+    L += ["Per-seed scores: [scores.csv](scores.csv). Regenerate: `python plot_paper.py --root %s --random %s --out %s`"
           % (args.root.replace(os.sep, "/"), args.random.replace(os.sep, "/"), out.replace(os.sep, "/")), ""]
     text = "\n".join(L)
     with open(os.path.join(out, "README.md"), "w", encoding="utf-8") as f:
@@ -395,11 +505,13 @@ def main(argv=None):
         if sx and sy:
             lo, hi = boot_poi(sx, sy, rng)
             pairs.append(dict(x=x, y=y, nx=len(sx), ny=len(sy), p=poi(sx, sy), lo=lo, hi=hi))
+    fac = factorial(data, rng)
     fig_summary(data, stats, rnd, a.out, plt)
+    fig_factorial(fac, a.out, plt)
     fig_improvement(pairs, a.out, plt)
     fig_eval_boss_hp(data, random_rows, a.out, plt)
     fig_train(data, a.late_from, a.max_steps, a.out, plt)
-    print(write_outputs(data, stats, pairs, random_rows, a, a.out))
+    print(write_outputs(data, stats, pairs, fac, random_rows, a, a.out))
 
 
 if __name__ == "__main__":

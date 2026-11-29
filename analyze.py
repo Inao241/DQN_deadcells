@@ -22,9 +22,9 @@ import os
 
 import numpy as np
 
-ORDER = ["random", "human", "dqn", "double", "double_per", "double_dueling", "double_per_dueling"]
+ORDER = ["random", "human", "dqn", "dqn_per", "double", "double_per", "double_dueling", "double_per_dueling"]
 PRETTY = {
-    "random": "Random", "human": "Human", "dqn": "DQN", "double": "Double DQN",
+    "random": "Random", "human": "Human", "dqn": "DQN", "dqn_per": "DQN + PER", "double": "Double DQN",
     "double_per": "Double + PER", "double_dueling": "Double + Dueling",
     "double_per_dueling": "Double + PER + Dueling",
 }

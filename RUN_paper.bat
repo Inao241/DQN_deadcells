@@ -1,11 +1,12 @@
 @echo off
 rem All training for the paper, in order (2026-11-18: re-run without the enrage curriculum):
 rem   [1/3] random baseline, 20 episodes (runs_tune\random_3x\seed0; no training, so unaffected)
-rem   [2/3] run_experiments.py: double_per_dueling, double_per, dqn, double x seeds 0-3, 180k steps
+rem   [2/3] run_experiments.py: double_per_dueling, double_per, dqn, double, dqn_per x seeds 0-3, 180k steps
 rem         (runs_paper_180k\), ~5.5 h per new run incl. the evals of final.pt, best.pt (20 episodes
 rem         each) and the 150k/160k/170k snapshots (10 each). 2026-11-24: budget 150k -> 180k; the
 rem         runs that had finished 150k (runs_paper\, kept as the 150k archive) are copied by
 rem         prepare_extension.py and continued from their resume.pt (~1.5 h each incl. evals).
+rem         2026-11-28: dqn_per added (DQN + PER, no Double), so Double and PER form a 2x2 design.
 rem   [3/3] RUN_baselines.bat: random, dqn, rainbow (= paper agent), btr, ppo x seeds 0-2,
 rem         seed-major (runs_baselines\), ~5 h per run
 rem The enrage-curriculum (enr50) runs of 11-02..11-18 are in runs_enr50\ (not used by the paper).
@@ -18,7 +19,7 @@ rem Check a run while it trains (another window): python check_progress.py runs_
 rem
 rem Step 2 order: within each seed the configs run in ABL_CONFIGS order (seed-major: all configs
 rem for seed 0, then seed 1, ...), so a stopped queue still leaves complete seeds.
-set ABL_CONFIGS=double_per_dueling double_per dqn double
+set ABL_CONFIGS=double_per_dueling double_per dqn double dqn_per
 set ABL_SEEDS=0 1 2 3
 set GAME_SPEED=3
 set MAX_STEPS=180000
