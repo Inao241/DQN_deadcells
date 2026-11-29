@@ -1,6 +1,6 @@
 # Shared by EVERY algorithm (train.py refuses an algo config that sets any of these keys).
 # Values = the paper's setting (= PAPER_ARGS in RUN_paper.bat). 2026-11-18: no enrage curriculum.
-budget: 150000            # training env steps (agent decisions), same for every algorithm
+budget: 180000            # training env steps (agent decisions), same for every algorithm
 env:
   game_speed: 3.0
   reward: race

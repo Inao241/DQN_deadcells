@@ -20,8 +20,8 @@
 | Episode rules | as `train_ablation.py`: RunGuard, glitch wins and capture losses not learned from, 5000-step cap, `force_end_episode` |
 | Enrage curriculum | off (paper setting since 2026-11-18): every training and eval episode is a full fight. The code still supports it (`enrage_start_prob` > 0: that share of training episodes starts at `enrage_start_frac` boss HP, drawn from an RNG seeded by `--seed`), but the earlier enr50 runs (in `runs_enr50/`) won those starts by plain attacking without it carrying over to full fights |
 | Game speed | 3x |
-| Budget | 150 000 training env steps (agent decisions); training stops exactly there (the cut episode is logged as `budget`). Eval steps don't count |
-| Eval | greedy policy (no epsilon, noise off, PPO `deterministic=True`) for 5 episodes at step 0 and every 15 000 steps (at the next training episode end), and 20 episodes at 150 000. Glitch / capture-lost eval episodes are logged and replayed |
+| Budget | 180 000 training env steps (agent decisions); training stops exactly there (the cut episode is logged as `budget`). Eval steps don't count |
+| Eval | greedy policy (no epsilon, noise off, PPO `deterministic=True`) for 5 episodes at step 0 and every 15 000 steps (at the next training episode end), and 20 episodes at 180 000. Glitch / capture-lost eval episodes are logged and replayed |
 | Real time | the game is never paused, for any algorithm (as in `train_ablation.py`): select -> keys -> capture -> learn -> next step, all synchronous. Every agent does a dry-run warmup (real forward/backward/optimizer step on dummy data, then all weights, optimizer state and RNGs restored) before the first episode, so CUDA init doesn't show as a stall in the game |
 | Latency | per step: wall time from "observation ready" to "action sent" (selection + learning + bookkeeping). Logged per episode: mean, p95, max |
 | Seeds | `--seed` seeds python `random`, NumPy, torch (+CUDA), the agent's own RNG, the action space, SB3 and the curriculum RNG (unused while the curriculum is off). The game itself is not deterministic |
@@ -34,7 +34,7 @@ latencies in ms, wall_clock in seconds (summed over resumed parts). TensorBoard:
 
 ## Hyperparameters (for the appendix)
 
-Notation: B = budget = 150 000 env steps. "x B" = given as a fraction of the budget.
+Notation: B = budget = 180 000 env steps (150 000 until 2026-11-28, aligned with the ablation runs). "x B" = given as a fraction of the budget.
 
 ### Random
 Uniform over the 15 joint actions. No parameters. It does not learn, so it is not trained: `train.py --algo random`
@@ -54,8 +54,8 @@ plays the whole eval again.
 | Update frequency | 1 gradient step / 4 env steps | 4 |
 | Target update | hard copy every 10 000 env steps | C = 10 000 |
 | Replay | uniform, 30 000 transitions | 1 000 000 |
-| Replay start | 0.001 x B = 150 steps | 50 000 of 50M frames |
-| Exploration | epsilon 1.0 -> 0.1 linear over 0.02 x B = 3 000 steps | 1M of 50M frames |
+| Replay start | 0.001 x B = 180 steps | 50 000 of 50M frames |
+| Exploration | epsilon 1.0 -> 0.1 linear over 0.02 x B = 3 600 steps | 1M of 50M frames |
 | Reward clipping | none | [-1, 1] |
 
 ### Paper agent ("rainbow" in train.py)
@@ -101,8 +101,8 @@ The exact values SB3 used are written to `<run>/ppo_effective_hparams.json`.
 | Grad clip | norm 10 | 10 |
 | Target network | hard copy every 500 gradient steps (= 2 000 env steps) | 500 gradient steps |
 | Replay | PER alpha 0.2, IS exponent 0.2, 30 000 transitions | alpha 0.2, IS exponent = alpha (as in the repo's PER.sample), 2^20 |
-| Replay start | 0.004 x B = 600 steps | 200k of 50M steps |
-| Epsilon | 1.0 -> 0.01 with BTR's rule eps -= (eps - 0.01) / (0.04 x B = 6 000) per step; off after 0.5 x B | 2M steps; off after 50 % (100M of 200M frames) |
+| Replay start | 0.004 x B = 720 steps | 200k of 50M steps |
+| Epsilon | 1.0 -> 0.01 with BTR's rule eps -= (eps - 0.01) / (0.04 x B = 7 200) per step; off after 0.5 x B | 2M steps; off after 50 % (100M of 200M frames) |
 | Eval | greedy, noise off, epsilon 0 | epsilon 0.01 before 125M frames, then 0 |
 | Envs | 1 | 64 |
 | Reward clipping | none | [-1, 1] |

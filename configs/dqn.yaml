@@ -10,7 +10,7 @@ train_freq: 4                 # one gradient step every 4 env steps ("update fre
 target_update_steps: 10000    # hard copy every C = 10000 env steps
 eps_start: 1.0
 eps_final: 0.1
-eps_decay_steps_frac: 0.02    # linear 1.0 -> 0.1 over the first 2 % of the budget (3000 steps)
+eps_decay_steps_frac: 0.02    # linear 1.0 -> 0.1 over the first 2 % of the budget (3600 steps)
 learning_starts_frac: 0.001   # replay start size (150 steps; at least one batch)
 optimizer:                    # RMSProp: lr 0.00025, squared-gradient momentum 0.95, min squared gradient 0.01
   lr: 2.5e-4
