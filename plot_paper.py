@@ -43,7 +43,10 @@ Outputs in --out:
 import argparse
 import csv
 import glob
+import json
+import math
 import os
+import re
 import warnings
 
 import numpy as np
@@ -385,6 +388,123 @@ def fmt_ci(m, lo, hi):
     return "–" if np.isnan(m) else "%.0f [%.0f, %.0f]" % (m, lo, hi)
 
 
+def run_configs(data):
+    """[(config name, seed, config.json)] of the finished runs."""
+    out = []
+    for cfg in CONFIGS:
+        for s, v in sorted(data.get(cfg, {}).items()):
+            p = os.path.join(v["dir"], "config.json")
+            if v["done"] and os.path.exists(p):
+                with open(p) as f:
+                    out.append((cfg, s, json.load(f)))
+    return out
+
+
+def mod_step_frames():
+    """STEP_FRAMES of lib/mod_env.py (read as text: importing it needs the mod's dependencies)."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "mod_env.py")) as f:
+            m = re.search(r"^STEP_FRAMES\s*=\s*(\d+)", f.read(), re.M)
+        return int(m.group(1)) if m else None
+    except OSError:
+        return None
+
+
+def g(x):
+    """Compact number: 0.0001 -> 1e-04, 30000 -> 30000, 0.25 -> 0.25."""
+    return "%g" % x if isinstance(x, (int, float)) else str(x)
+
+
+def setting_lines(data, args):
+    """The setting paragraph, from the finished runs' own config.json (never hard-coded), plus every
+    key whose value differs between runs."""
+    runs = run_configs(data)
+    if not runs:
+        return ["Setting: no finished runs."]
+    backend = lambda c: c.get("backend", "realtime")  # runs before the mod env have no backend key
+
+    def one(k):
+        vals = {json.dumps(c.get(k)) for _, _, c in runs}
+        return runs[0][2].get(k) if len(vals) == 1 else None
+
+    c0 = runs[0][2]
+    v = lambda k: g(c0.get(k)) if one(k) is not None or all(c.get(k) is None for _, _, c in runs) else "(differs)"
+    parts = []
+    if one("backend") is None and len({backend(c) for _, _, c in runs}) > 1:
+        env = "MIXED environments (see below)"
+    elif backend(c0) == "mod":
+        sf = mod_step_frames()
+        env = ("lockstep modded Dead Cells (RLBridge mod, `--backend mod`): the game only advances when the agent "
+               "acts, %s per agent step with the same key timing and observation as the real-time env, so game "
+               "speed and compute time do not affect the fight" % ("%d game frames" % sf if sf else "a fixed number of game frames"))
+    else:
+        env = "real-time Dead Cells at %sx game speed" % g(one("game_speed")) if one("game_speed") is not None \
+            else "real-time Dead Cells (game speed differs between runs, see below)"
+    parts.append("Environment: %s." % env)
+    if one("max_steps") is not None:
+        parts.append("Budget: %dk env steps per run (an episode ends after at most %s steps)."
+                     % (one("max_steps") // 1000, v("max_episode_steps")))
+    else:
+        parts.append("Budget: differs between runs (see below).")
+    if c0.get("reward") == "race":
+        parts.append("Reward: race reward (lambda %s, win bonus %s)." % (v("reward_lambda"), v("reward_win_bonus")))
+    else:
+        parts.append("Reward: %s." % c0.get("reward"))
+    p_enr = c0.get("enrage_start_prob") or 0
+    parts.append("No enrage curriculum (every episode is a full fight)." if p_enr == 0 else
+                 "Enrage curriculum: %.0f%% of training episodes start at %.0f%% boss HP."
+                 % (100 * p_enr, 100 * c0.get("enrage_start_frac", 0)))
+    parts.append("Learner: batch %s, gamma %s, Adam lr %s, soft target update tau %s, replay capacity %s, "
+                 "one update every %s env steps; epsilon %s -> %s (exponential, %s-step scale)."
+                 % tuple(v(k) for k in ("batch_size", "gamma", "lr", "tau", "capacity", "train_every",
+                                        "eps_start", "eps_end", "eps_decay")))
+    per_runs = [c for _, _, c in runs if c.get("per")]
+    if per_runs:
+        c = per_runs[0]
+        parts.append("PER (configs with PER): alpha %s, beta %s -> %s (%s-step scale), priority floor %s."
+                     % tuple(g(c.get(k)) for k in ("alpha", "beta_start", "beta_end", "beta_decay", "min_prob")))
+    if c0.get("snapshot_every"):
+        parts.append("Checkpoints: policy snapshots every %dk steps from %dk; best.pt = best %s-episode mean "
+                     "training return." % (c0["snapshot_every"] // 1000, c0.get("snapshot_from", 0) // 1000,
+                                           g(c0.get("best_window"))))
+    parts.append("Only finished seeds.")
+    # keys that should be equal across runs (not the config's own double/per/dueling/seed)
+    keys = ("backend", "game_speed", "max_steps", "max_episode_steps", "reward", "reward_lambda", "reward_win_bonus",
+            "enrage_start_prob", "enrage_start_frac", "batch_size", "gamma", "lr", "tau", "eps_start", "eps_end",
+            "eps_decay", "capacity", "train_every", "alpha", "beta_start", "beta_end", "beta_decay", "min_prob",
+            "best_window", "snapshot_every", "snapshot_from")
+    diffs = []
+    for k in keys:
+        if k == "game_speed" and all(backend(c) == "mod" for _, _, c in runs):
+            continue  # not used by the lockstep env (config.json keeps the parser default)
+        if k in ("alpha", "beta_start", "beta_end", "beta_decay", "min_prob"):
+            rs = [r for r in runs if r[2].get("per")]
+        else:
+            rs = runs
+        by = {}
+        for cfg, s, c in rs:
+            by.setdefault(json.dumps(backend(c) if k == "backend" else c.get(k)), []).append("%s s%d" % (LABEL[cfg], s))
+        if len(by) > 1:
+            diffs.append("`%s`: %s" % (k, "; ".join("%s (%s)" % (val, ", ".join(w)) for val, w in sorted(by.items()))))
+    lines = ["Setting (from the runs' config.json): " + " ".join(parts)]
+    if diffs:
+        lines += ["", "**Settings that differ between runs:** " + " · ".join(diffs)]
+    return lines
+
+
+def late_window_text(data, args):
+    """Epsilon at the start of the primary-score window and the episodes per seed in it."""
+    runs = run_configs(data)
+    eps = ""
+    if runs:
+        c = runs[0][2]
+        e = c["eps_end"] + (c["eps_start"] - c["eps_end"]) * math.exp(-args.late_from / c["eps_decay"])
+        eps = "epsilon %.2f there, " % e
+    n = [v["n_late"] for cfg in CONFIGS for v in data.get(cfg, {}).values() if v["done"]]
+    eps_n = "%d-%d full fights per seed" % (min(n), max(n)) if n else "no finished seeds"
+    return eps + eps_n
+
+
 def write_outputs(data, stats, pairs, fac, random_rows, args, out):
     with open(os.path.join(out, "scores.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -401,15 +521,13 @@ def write_outputs(data, stats, pairs, fac, random_rows, args, out):
         return ", ".join("s%d %.0f" % (s, v["score"][k]) for s, v in sorted(data.get(cfg, {}).items())
                          if v["done"] and not np.isnan(v["score"][k])) or "–"
 
-    L = ["# Ablation results (%s)" % args.root.replace(os.sep, "/"), "",
-         "Setting: 3x game speed, %dk env steps, race reward (lambda 0.25, win bonus 50), replay capacity 30000, "
-         "train every 2 steps, no enrage curriculum. Only finished seeds." % (args.max_steps // 1000), "",
-         "**Primary score: training win rate over the last 50k steps** (episodes after %dk steps; epsilon is 0.02 "
-         "there, 90-120 full fights per seed). It averages the late policy instead of one checkpoint, and every run "
+    L = ["# Ablation results (%s)" % args.root.replace(os.sep, "/"), ""] + setting_lines(data, args) + ["",
+         "**Primary score: training win rate over the last 50k steps** (episodes after %dk steps; %s). "
+         "It averages the late policy instead of one checkpoint, and every run "
          "has it. Eval scores: 20 greedy fights per checkpoint (final.pt, best.pt); multi-checkpoint = mean over "
          "the evaluated policy snapshots (10 fights each; the 150k one of a run continued from 150k reuses its "
          "20-fight final.pt eval) and final.pt, only for runs with snapshots."
-         % (args.late_from // 1000), "",
+         % (args.late_from // 1000, late_window_text(data, args)), "",
          "Over seeds: IQM (interquartile mean; equals the mean for n <= 3) with a 95% stratified bootstrap CI "
          "(Agarwal et al. 2021). With 2-4 seeds the CIs are optimistic; read them as descriptive.", "",
          "| Config | Seeds | Late training (primary) | final.pt eval | best.pt eval | Multi-ckpt eval |",
