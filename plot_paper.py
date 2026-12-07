@@ -83,8 +83,8 @@ N_BOOT = 5000
 # --baselines names their runs root. Their own colors (validated as a line set, adjacent pairs): within a panel
 # every method has its own hue, and every mark also carries its name (tick label / legend).
 BASELINES = ["dqn", "ppo", "rainbow", "btr"]
-BL_LABEL = {"dqn": "DQN (Nature)", "ppo": "PPO", "rainbow": "Rainbow", "btr": "BTR"}
-BL_TICK = {"dqn": "DQN\n(Nature)", "ppo": "PPO", "rainbow": "Rainbow", "btr": "BTR"}
+BL_LABEL = {"dqn": "DQN (Mnih et al. 2015)", "ppo": "PPO", "rainbow": "Rainbow", "btr": "BTR"}
+BL_TICK = {"dqn": "DQN\n(Mnih et al.\n2015)", "ppo": "PPO", "rainbow": "Rainbow", "btr": "BTR"}
 BL_COLOR = {"dqn": "#008a17", "ppo": "#d6489a", "rainbow": "#5a4fcf", "btr": "#ec4647"}
 
 
@@ -518,7 +518,7 @@ def baseline_lines(bl, bl_stats, args):
          "Same environment, reward and %dk-step budget, trained by `train.py` with each algorithm's own "
          "hyperparameters (BASELINES.md). Primary score as above (training episodes after %dk steps). "
          "Final eval: the greedy eval at the budget (20 fights per seed), the counterpart of final.pt. "
-         "Note: DQN (Nature) keeps epsilon 0.1 in training, so its training win rate is lower than its greedy "
+         "Note: DQN (Mnih et al. 2015) keeps epsilon 0.1 in training, so its training win rate is lower than its greedy "
          "eval; Rainbow has the hyperparameters of the ablation's Double+PER+Dueling."
          % (args.max_steps // 1000, args.late_from // 1000), "",
          "| Algorithm | Seeds | Late training (primary) | Final eval | Per seed: late training | Per seed: final eval |",
