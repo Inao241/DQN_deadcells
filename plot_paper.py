@@ -39,6 +39,11 @@ Outputs in --out:
     train_curves.png  training win rate / boss HP left vs env steps (rolling 50 episodes)
     scores.csv        every per-seed score (table view of the figures)
     README.md         tables + the figures
+With --baselines <runs root of run_baselines.py> (e.g. runs_baselines_mod), also:
+    combined.png         baselines next to the ablation: primary score and final greedy eval (IQM + CI + seeds),
+                         training curves of both groups
+    baseline_scores.csv  per-seed baseline scores; README.md gets a baselines table
+    python plot_paper.py --root runs_mod --random runs_mod/random/seed0/eval.csv --baselines runs_baselines_mod --out results_mod
 """
 import argparse
 import csv
@@ -74,6 +79,13 @@ PAIRS = [("double", "dqn"), ("double_per", "double"), ("double_per_dueling", "do
 # 2x2 Double x PER: (double, per) -> config
 CELLS = {(0, 0): "dqn", (0, 1): "dqn_per", (1, 0): "double", (1, 1): "double_per"}
 N_BOOT = 5000
+# Baseline algorithms (train.py / run_baselines.py, BASELINES.md), put next to the ablation in combined.png when
+# --baselines names their runs root. Their own colors (validated as a line set, adjacent pairs): within a panel
+# every method has its own hue, and every mark also carries its name (tick label / legend).
+BASELINES = ["dqn", "ppo", "rainbow", "btr"]
+BL_LABEL = {"dqn": "DQN (Nature)", "ppo": "PPO", "rainbow": "Rainbow", "btr": "BTR"}
+BL_TICK = {"dqn": "DQN\n(Nature)", "ppo": "PPO", "rainbow": "Rainbow", "btr": "BTR"}
+BL_COLOR = {"dqn": "#008a17", "ppo": "#d6489a", "rainbow": "#5a4fcf", "btr": "#ec4647"}
 
 
 def read(path):
@@ -338,8 +350,8 @@ def fig_eval_boss_hp(data, random_rows, out, plt):
     plt.close(fig)
 
 
-def rolling_on_grid(rows, key, grid, window=50):
-    steps = np.array([fnum(r["global_step"]) for r in rows])
+def rolling_on_grid(rows, key, grid, window=50, step_key="global_step"):
+    steps = np.array([fnum(r[step_key]) for r in rows])
     if key == "boss_left":
         vals = np.array([0.0 if int(fnum(r["win"])) == 1 else fnum(r["boss_hp_frac_end"]) * 100 for r in rows])
     else:
@@ -382,6 +394,149 @@ def fig_train(data, late_from, max_steps, out, plt):
     fig.tight_layout()
     fig.savefig(os.path.join(out, "train_curves.png"), dpi=150)
     plt.close(fig)
+
+
+def load_baselines(root, late_from):
+    """Baseline runs (train.py): <root>/<algo>/seed<k>/episodes.csv holds training and eval episodes.
+    late  = training win rate after late_from (full fights that ended in a win or a loss), as for the ablation
+    final = the greedy eval at the last eval point (20 episodes at the budget), the counterpart of final.pt"""
+    data = {}
+    for algo in BASELINES:
+        for d in sorted(glob.glob(os.path.join(root, algo, "seed*"))):
+            seed = int(os.path.basename(d)[4:])
+            rows = read(os.path.join(d, "episodes.csv"))
+            train = [r for r in rows if r["is_eval"] == "0" and r.get("outcome") in ("win", "loss")
+                     and fnum(r.get("boss_start_frac", 1)) >= 0.999]
+            ev = [r for r in rows if r["is_eval"] == "1"]
+            last = max((int(fnum(r["eval_point"])) for r in ev), default=None)
+            final = [r for r in ev if int(fnum(r["eval_point"])) == last] if ev else []
+            late = [r for r in train if fnum(r["env_step"]) > late_from]
+            data.setdefault(algo, {})[seed] = {
+                "dir": d, "done": os.path.exists(os.path.join(d, "DONE")), "train": train, "final_rows": final,
+                "n_late": len(late), "n_final": len(final),
+                "score": {"late": winrate(late) if late else float("nan"),
+                          "final": winrate(final) if final else float("nan")}}
+    return data
+
+
+def fig_combined(data, bl, bl_stats, stats, rnd, late_from, max_steps, out, plt):
+    """One figure: baselines and ablation side by side on the primary score and the final greedy eval
+    (top), and their training curves (bottom, one panel per group so each method keeps its own color)."""
+    cols = [("bl", a, BL_TICK[a], BL_COLOR[a], bl_stats[a]) for a in BASELINES
+            if any(v["done"] for v in bl.get(a, {}).values())]
+    n_bl = len(cols)
+    cols += [("ab", c, TICK[c], COLOR[c], stats[c]) for c in active(data)]
+    xpos = [i if i < n_bl else i + 1 for i in range(len(cols))]  # one empty slot between the groups
+
+    def vals_of(group, name, key):
+        return seeds_of(bl if group == "bl" else data, name, key)
+
+    fig = plt.figure(figsize=(15, 10))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.15, 1], hspace=0.42, wspace=0.08,
+                          left=0.06, right=0.99, top=0.88, bottom=0.07)
+    top = [fig.add_subplot(gs[0, 0])]
+    top.append(fig.add_subplot(gs[0, 1], sharey=top[0]))
+    panels = (("late", "a  Training win rate, last 50k steps (primary)"),
+              ("final", "b  Greedy eval of the final policy (20 fights)"))
+    for ax, (key, title) in zip(top, panels):
+        style(ax)
+        ticks = []
+        for x, (group, name, tick, color, st) in zip(xpos, cols):
+            vals = vals_of(group, name, key)
+            m, lo, hi = st[key]
+            ticks.append(tick + ("\n%.0f%%" % m if vals else "\n–"))
+            if not vals:
+                continue
+            ax.plot([x, x], [lo, hi], color=color, lw=2.5, alpha=0.55, solid_capstyle="round", zorder=2)
+            ax.plot([x - 0.24, x + 0.24], [m, m], color=INK, lw=2, zorder=4)
+            xs = x + (np.linspace(-0.13, 0.13, len(vals)) if len(vals) > 1 else np.zeros(1))
+            ax.scatter(xs, vals, s=40, color=color, edgecolor="white", lw=1.5, zorder=3)
+        if n_bl:
+            ax.axvline(n_bl, color=GRID, lw=1.2, zorder=1)
+            nb = sorted({len(vals_of("bl", c[1], key)) for c in cols[:n_bl]})
+            na = sorted({len(vals_of("ab", c[1], key)) for c in cols[n_bl:]})
+            ax.text((n_bl - 1) / 2, 106, "Baselines (%s seeds)" % "/".join(map(str, nb)), ha="center",
+                    fontsize=9, color=INK2)
+            ax.text(n_bl + 1 + (len(cols) - n_bl - 1) / 2, 106, "Ablation (%s seeds)" % "/".join(map(str, na)),
+                    ha="center", fontsize=9, color=INK2)
+        if rnd is not None and key == "final":
+            ax.axhline(rnd, color=RANDOM_COLOR, lw=1.5, ls="--", zorder=1)
+            ax.text(xpos[-1] + 0.45, rnd + 1.5, "random %.0f%%" % rnd, ha="right", va="bottom", fontsize=8,
+                    color=INK2)
+        ax.set_xticks(xpos)
+        ax.set_xticklabels(ticks, fontsize=8, color=INK)
+        ax.set_xlim(-0.6, xpos[-1] + 0.6)
+        ax.set_ylim(-3, 103)
+        ax.set_title(title, fontsize=10, color=INK, loc="left", pad=26)
+    plt.setp(top[1].get_yticklabels(), visible=False)
+    top[0].set_ylabel("Win rate (%)", fontsize=9, color=INK2)
+
+    grid = np.linspace(0, max_steps, 301)
+    bottom = [fig.add_subplot(gs[1, 0])]
+    bottom.append(fig.add_subplot(gs[1, 1], sharey=bottom[0]))
+    groups = ((bottom[0], "c  Baselines: training win rate", bl, [c for g, c, *_ in cols if g == "bl"],
+               BL_LABEL, BL_COLOR, "env_step"),
+              (bottom[1], "d  Ablation: training win rate", data, [c for g, c, *_ in cols if g == "ab"],
+               LABEL, COLOR, "global_step"))
+    for ax, title, src, names, label, color, step_key in groups:
+        style(ax)
+        ax.axvspan(late_from / 1000, max_steps / 1000, color=GRID, alpha=0.45, lw=0, zorder=0)
+        for name in names:
+            ys = []
+            for v in src.get(name, {}).values():
+                if not v["done"]:
+                    continue
+                y = rolling_on_grid(v["train"], "win", grid, step_key=step_key)
+                if y is not None:
+                    ax.plot(grid / 1000, y, color=color[name], lw=0.7, alpha=0.25)
+                    ys.append(y)
+            if ys:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    m = np.nanmean(np.vstack(ys), axis=0)
+                ax.plot(grid / 1000, m, color=color[name], lw=2, label="%s (n=%d)" % (label[name], len(ys)))
+        ax.set_xlabel("Env steps (k)", fontsize=9, color=INK2)
+        ax.set_xlim(0, max_steps / 1000)
+        ax.set_ylim(-2, 102)
+        ax.set_title(title, fontsize=10, color=INK, loc="left")
+        ax.legend(frameon=False, fontsize=8, loc="upper left")
+        ax.text(late_from / 1000 + 1.5, 3, "primary-score\nwindow", fontsize=8, color=INK2, va="bottom")
+    plt.setp(bottom[1].get_yticklabels(), visible=False)
+    bottom[0].set_ylabel("Win rate (%), rolling 50 episodes", fontsize=9, color=INK2)
+    fig.suptitle("Baselines vs ablation, same environment and budget (%dk env steps)" % (max_steps // 1000),
+                 fontsize=12, color=INK, x=0.01, ha="left")
+    fig.text(0.01, 0.935, "Top: black bar = IQM over seeds, colored bar = 95% stratified bootstrap CI, dots = seeds."
+             "  Bottom: thick = mean over seeds, thin = seeds (epsilon-greedy / noisy / stochastic training "
+             "policy).", fontsize=9, color=INK2, ha="left")
+    fig.savefig(os.path.join(out, "combined.png"), dpi=150)
+    plt.close(fig)
+
+
+def baseline_lines(bl, bl_stats, args):
+    """README section: the baselines next to the ablation table."""
+    L = ["", "## Baselines (%s)" % args.baselines.replace(os.sep, "/"), "",
+         "Same environment, reward and %dk-step budget, trained by `train.py` with each algorithm's own "
+         "hyperparameters (BASELINES.md). Primary score as above (training episodes after %dk steps). "
+         "Final eval: the greedy eval at the budget (20 fights per seed), the counterpart of final.pt. "
+         "Note: DQN (Nature) keeps epsilon 0.1 in training, so its training win rate is lower than its greedy "
+         "eval; Rainbow has the hyperparameters of the ablation's Double+PER+Dueling."
+         % (args.max_steps // 1000, args.late_from // 1000), "",
+         "| Algorithm | Seeds | Late training (primary) | Final eval | Per seed: late training | Per seed: final eval |",
+         "|---|---|---|---|---|---|"]
+    for a in BASELINES:
+        if not any(v["done"] for v in bl.get(a, {}).values()):
+            continue
+        ps = lambda k: ", ".join("s%d %.0f" % (s, v["score"][k]) for s, v in sorted(bl[a].items())
+                                 if v["done"] and not np.isnan(v["score"][k])) or "–"
+        L.append("| %s | %d | %s | %s | %s | %s |" % (BL_LABEL[a], len(seeds_of(bl, a, "late")),
+                                                     fmt_ci(*bl_stats[a]["late"]), fmt_ci(*bl_stats[a]["final"]),
+                                                     ps("late"), ps("final")))
+    unf = ["- %s seed %d: not finished, not included" % (BL_LABEL[a], s)
+           for a in BASELINES for s, v in sorted(bl.get(a, {}).items()) if not v["done"]]
+    if unf:
+        L += [""] + unf
+    L += ["", "![baselines vs ablation](combined.png)"]
+    return L
 
 
 def fmt_ci(m, lo, hi):
@@ -505,7 +660,7 @@ def late_window_text(data, args):
     return eps + eps_n
 
 
-def write_outputs(data, stats, pairs, fac, random_rows, args, out):
+def write_outputs(data, stats, pairs, fac, random_rows, args, out, bl_lines=None):
     with open(os.path.join(out, "scores.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["config", "seed", "done", "late_train_winrate", "late_train_episodes", "final_eval_winrate",
@@ -541,6 +696,7 @@ def write_outputs(data, stats, pairs, fac, random_rows, args, out):
           "|---|---|---|---|---|"]
     for cfg in active(data):
         L.append("| %s | %s |" % (LABEL[cfg], " | ".join(per_seed(cfg, k) for k, _ in SCORES)))
+    L += bl_lines or []
     L += ["", "## Probability of improvement (primary score)", "",
           "P(X > Y): chance that a random seed of X has a higher score than a random seed of Y (ties 1/2), "
           "95% bootstrap CI. 0.5 = no difference; a CI that contains 0.5 means the seeds cannot tell them apart.", "",
@@ -578,8 +734,11 @@ def write_outputs(data, stats, pairs, fac, random_rows, args, out):
           "![eval boss hp](eval_boss_hp.png)", "", "![training curves](train_curves.png)", ""]
     if fac is not None:
         L += ["![double x per](factorial.png)", ""]
-    L += ["Per-seed scores: [scores.csv](scores.csv). Regenerate: `python plot_paper.py --root %s --random %s --out %s`"
-          % (args.root.replace(os.sep, "/"), args.random.replace(os.sep, "/"), out.replace(os.sep, "/")), ""]
+    L += ["Per-seed scores: [scores.csv](scores.csv)%s. Regenerate: `python plot_paper.py --root %s --random %s%s --out %s`"
+          % (", [baseline_scores.csv](baseline_scores.csv)" if args.baselines else "",
+             args.root.replace(os.sep, "/"), args.random.replace(os.sep, "/"),
+             " --baselines %s" % args.baselines.replace(os.sep, "/") if args.baselines else "",
+             out.replace(os.sep, "/")), ""]
     text = "\n".join(L)
     with open(os.path.join(out, "README.md"), "w", encoding="utf-8") as f:
         f.write(text)
@@ -594,6 +753,9 @@ def main(argv=None):
     p.add_argument("--max-steps", type=int, default=180000, help="training budget of the runs")
     p.add_argument("--late-from", type=int, default=None,
                    help="primary score: training episodes after this step (default: --max-steps - 50000)")
+    p.add_argument("--baselines", default=None,
+                   help="runs root of the baseline algorithms (run_baselines.py), e.g. runs_baselines_mod: adds "
+                        "combined.png (baselines next to the ablation), a README section and baseline_scores.csv")
     a = p.parse_args(argv)
     if a.late_from is None:
         a.late_from = a.max_steps - 50000
@@ -629,7 +791,23 @@ def main(argv=None):
     fig_improvement(pairs, a.out, plt)
     fig_eval_boss_hp(data, random_rows, a.out, plt)
     fig_train(data, a.late_from, a.max_steps, a.out, plt)
-    print(write_outputs(data, stats, pairs, fac, random_rows, a, a.out))
+    bl_lines = None
+    if a.baselines:
+        bl = load_baselines(a.baselines, a.late_from)
+        bl_stats = {b: {k: (iqm(seeds_of(bl, b, k)),) + boot_iqm(seeds_of(bl, b, k), rng) for k in ("late", "final")}
+                    for b in BASELINES}
+        fig_combined(data, bl, bl_stats, stats, rnd, a.late_from, a.max_steps, a.out, plt)
+        bl_lines = baseline_lines(bl, bl_stats, a)
+        with open(os.path.join(a.out, "baseline_scores.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["algo", "seed", "done", "late_train_winrate", "late_train_episodes", "final_eval_winrate",
+                        "final_eval_episodes"])
+            for b in BASELINES:
+                for s, v in sorted(bl.get(b, {}).items()):
+                    w.writerow([b, s, int(v["done"])] + ["" if np.isnan(x) else "%.1f" % x for x in [v["score"]["late"]]]
+                               + [v["n_late"]] + ["" if np.isnan(v["score"]["final"]) else "%.1f" % v["score"]["final"],
+                                                  v["n_final"]])
+    print(write_outputs(data, stats, pairs, fac, random_rows, a, a.out, bl_lines))
 
 
 if __name__ == "__main__":
