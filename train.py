@@ -11,7 +11,8 @@ The original training script is train_legacy.py; train_ablation.py / evaluate.py
 
 Run dir (default runs_baselines/<algo>/seed<S>): config.json, episodes.csv, tb/, resume.pt
 (continue after q / a game error: re-run the same command), final.pt (or final_ppo.zip),
-summary.json, DONE. Keys: q = stop (exit 2), p = pause.
+summary.json, DONE. Stop / pause: type q / p + Enter in this console (exit 2 on q); the
+screen backend also keeps the global q / p hotkeys (the game has the focus there).
 """
 import os as _os
 _os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -51,6 +52,10 @@ def build_parser():
     p.add_argument("--fresh", action="store_true")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-resize-window", action="store_true")
+    # same as ablation_common.add_backend_args (not imported here: --mock must set up its fakes first)
+    p.add_argument("--backend", default="screen", choices=["screen", "mod"],
+                   help="screen = original real-time env; mod = lockstep env via the RLBridge mod")
+    p.add_argument("--mod-port", type=int, default=5555)
     p.add_argument("--no-tensorboard", action="store_true")
     return p
 
@@ -143,7 +148,10 @@ def main(argv=None):
     common, acfg = cfg["common"], cfg["algo"]
     budget = int(common["budget"])
     run_dir = args.run_dir or os.path.join(args.runs_root, args.algo, "seed%d" % args.seed)
-    cfg_key = json.dumps(dict(common=common, algo=acfg, seed=args.seed, mock=args.mock), sort_keys=True)
+    key = dict(common=common, algo=acfg, seed=args.seed, mock=args.mock)
+    if args.backend != "screen":   # (screen runs keep their old key, so they still resume)
+        key["backend"] = args.backend
+    cfg_key = json.dumps(key, sort_keys=True)
     status, ck = prepare_run_dir(run_dir, cfg_key, args.fresh)
     if status == "done":
         print(run_dir, "already DONE")
@@ -153,7 +161,7 @@ def main(argv=None):
     C.seed_everything(args.seed)
     torch.backends.cudnn.benchmark = False
 
-    info = dict(algo=args.algo, seed=args.seed, budget=budget, common=common, algo_cfg=acfg,
+    info = dict(algo=args.algo, seed=args.seed, backend=args.backend, budget=budget, common=common, algo_cfg=acfg,
                 algo_config_path=cfg["algo_config_path"], mock=args.mock, device=args.device,
                 git_commit=git_commit(), env_info=C.env_info(),
                 resumed_from_step=ck["env"]["train_steps"] if ck else None)
@@ -167,11 +175,18 @@ def main(argv=None):
         except Exception:
             writer = None
     e = common["env"]
-    session = C.GameSession(resize_window=not (args.no_resize_window or args.mock),
-                            game_speed=e["game_speed"], reward=e["reward"], reward_lambda=e["reward_lambda"],
-                            reward_win_bonus=e["reward_win_bonus"])
+    if args.backend == "mod" and not args.mock:
+        from lib.mod_env import ModSession
+        session = ModSession(port=args.mod_port, resize_window=not args.no_resize_window, reward=e["reward"],
+                             reward_lambda=e["reward_lambda"], reward_win_bonus=e["reward_win_bonus"])
+    else:
+        session = C.GameSession(resize_window=not (args.no_resize_window or args.mock),
+                                game_speed=e["game_speed"], reward=e["reward"], reward_lambda=e["reward_lambda"],
+                                reward_win_bonus=e["reward_win_bonus"])
     guard = C.RunGuard(e.get("expect_player_hp", 0), e.get("preflight_s", 1.0), max_glitches=e.get("max_glitches", 3))
-    check_keys = (lambda: False) if args.mock else C.check_pause_or_quit
+    check_keys = (lambda: False) if args.mock else C.key_check_for(args.backend)
+    if not args.mock:
+        print(C.CONSOLE_HELP)
     env = make_env(session, args.algo, args.seed, run_dir, budget, e, common["eval"], guard=guard,
                    check_keys=check_keys, writer=writer, stop_at_step=args.stop_at_step)
     resume_every = int(common.get("resume_every_episodes", 20))

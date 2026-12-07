@@ -14,7 +14,8 @@ Outputs in --run-dir:
     tb/                  TensorBoard logs
     DONE                 written only when the step budget is reached
 
-Keys while running: q = stop (exit code 2), p = pause/resume.
+While running: type q + Enter in this console = stop (exit code 2), p + Enter = pause/resume;
+the screen backend also keeps the global q / p hotkeys (the game window has the focus there).
 Quitting with q (also a game error, Ctrl+C, or the last save every --resume-every episodes
 if the process was killed) saves resume.pt: re-run the same command and the run continues
 where it stopped (same replay buffer, nets, optimizer and RNG state). On q the current
@@ -104,6 +105,7 @@ def build_parser():
                    help="game speed set through speedhack.py (2.0 = what Cheat Engine was doing). "
                         "0 = don't touch the speed. The reset timings in lib/env.py assume 2x.")
     C.add_guard_args(p)
+    C.add_backend_args(p)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-resize-window", action="store_true")
     # display only (console line + window title), not saved as a hyperparameter difference
@@ -218,11 +220,12 @@ def main(argv=None, session_factory=None, check_keys=None):
             episode, global_step, len(buffer), ", dropped %d log rows of the unfinished episode" % n if n else ""))
     ep_log = C.CsvLogger(os.path.join(run_dir, "episodes.csv"), C.EPISODE_FIELDS)
     dmg = C.DamageRecorder(run_dir, "damage_events.csv", frame_prob=args.damage_frame_prob, prefix="train_")
-    check_keys = check_keys or C.check_pause_or_quit
+    if check_keys is None:
+        check_keys = C.key_check_for(args.backend)
+        print(C.CONSOLE_HELP)
 
-    session = (session_factory or (lambda: C.GameSession(
-        resize_window=not args.no_resize_window, game_speed=args.game_speed, reward=args.reward,
-        reward_lambda=args.reward_lambda, reward_win_bonus=args.reward_win_bonus)))()
+    session = (session_factory or (lambda: C.make_session(
+        args, reward=args.reward, reward_lambda=args.reward_lambda, reward_win_bonus=args.reward_win_bonus)))()
 
     exit_code, stop_reason = EXIT_OK, None
     t_run = time.time()

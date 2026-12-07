@@ -32,6 +32,9 @@ def main(argv=None):
     p.add_argument("--runs-root", default="runs_baselines")
     p.add_argument("--extra", default="", help='extra train.py args, e.g. "--mock --budget 3000"')
     p.add_argument("--plan", action="store_true")
+    p.add_argument("--backend", default="screen", choices=["screen", "mod"],
+                   help="mod = lockstep env via the RLBridge mod (game started with dcmod/rebuild_and_launch.ps1)")
+    p.add_argument("--mod-port", type=int, default=5555)
     a = p.parse_args(argv)
     queue = plan(a.algos, a.seeds)
     for i, (algo, seed) in enumerate(queue, 1):
@@ -53,7 +56,7 @@ def main(argv=None):
         if os.path.exists(os.path.join(run_dir, "DONE")):
             continue
         cmd = [sys.executable, os.path.join(HERE, "train.py"), "--algo", algo, "--seed", str(seed),
-               "--runs-root", a.runs_root] + shlex.split(a.extra)
+               "--runs-root", a.runs_root, "--backend", a.backend, "--mod-port", str(a.mod_port)] + shlex.split(a.extra)
         say("[%d/%d] start %s seed %d: %s" % (i, len(queue), algo, seed, " ".join(cmd[1:])))
         t0 = time.time()
         code = subprocess.call(cmd, cwd=HERE)

@@ -9,6 +9,12 @@
 `train_ablation.py`, `evaluate.py`, `ablation_common.py` and `lib/` are unchanged; the original
 `train.py` is now `train_legacy.py`. Runs go to `runs_baselines/<algo>/seed<S>/`.
 
+**Environment.** Since 2026-12-01 the paper uses the lockstep modded game, `--backend mod`
+(see `dcmod/README.md`): `python run_baselines.py --seeds 0 1 2 --backend mod --runs-root runs_baselines_mod`,
+or `RUN_mod.bat` for the whole queue. There the game advances only when the agent acts, so the
+*Game speed* and *Real time* rows below describe only the original screen backend (`--backend screen`,
+the default). Everything else in this file applies to both backends.
+
 ## What every algorithm shares
 
 | | |

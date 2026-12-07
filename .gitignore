@@ -14,3 +14,9 @@ runs_baselines/**/*.zip
 runs_baselines/**/tb/
 runs_baselines/**/tb_sb3/
 .venv/
+
+# dcmod build outputs and generated game API index (regenerate with dcmod/tools/ApiIndex)
+dcmod/game_api_index.txt
+dcmod/**/bin/
+dcmod/**/obj/
+dcmod/obs_check/

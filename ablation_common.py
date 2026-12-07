@@ -341,7 +341,30 @@ RACE_MAX_BOSS_STEP = 0.05    # one real hit is 0.2-0.6% of the boss: a bigger on
 RACE_MAX_PLAYER_STEP = 0.30  # biggest real hit in the old runs: 1686 HP = 11% of 15482
 # runs started before these settings existed used lib/env.py's reward
 LEGACY_CONFIG = {"reward": "orig", "reward_lambda": 1.0, "reward_win_bonus": 0.0,
-                 "enrage_start_prob": 0.0, "enrage_start_frac": 0.31}
+                 "enrage_start_prob": 0.0, "enrage_start_frac": 0.31, "backend": "screen"}
+
+# --------------------------------------------------------------------------- env backends
+# "screen": the original env (real-time game, keys sent to the window, screen grab, HP read from
+#           memory), GameSession below.
+# "mod":    the lockstep env through the RLBridge mod (dcmod/), lib/mod_env.ModSession. Runs of the
+#           two backends are different experiments and are never mixed (backend is a RESUME_KEY).
+BACKENDS = ("screen", "mod")
+
+
+def add_backend_args(p, default="screen"):
+    p.add_argument("--backend", default=default, choices=BACKENDS,
+                   help="screen = original real-time env; mod = lockstep env via the RLBridge mod "
+                        "(start the game with dcmod/rebuild_and_launch.ps1 first)")
+    p.add_argument("--mod-port", type=int, default=5555,
+                   help="RLBridge port of the game instance to use (DC_RL_PORT), for --backend mod")
+
+
+def make_session(args, **reward_cfg):
+    """The env for args.backend; reward_cfg: reward, reward_lambda, reward_win_bonus."""
+    if args.backend == "mod":
+        from lib.mod_env import ModSession
+        return ModSession(port=args.mod_port, resize_window=not args.no_resize_window, **reward_cfg)
+    return GameSession(resize_window=not args.no_resize_window, game_speed=args.game_speed, **reward_cfg)
 
 # --------------------------------------------------------------------------- enrage curriculum
 # The boss (The Concierge) enrages below 30% HP. 2026-10-31, double_per_dueling seed0 at 5x, last
@@ -876,20 +899,118 @@ class StepRecorder:
         self.boss.close()
 
 
-def check_pause_or_quit():
-    """Same keys as the original code: q = quit, p = pause/resume.
-    Returns True if the user asked to quit."""
-    import keyboard
-    if keyboard.is_pressed("q"):
-        return True
-    if keyboard.is_pressed("p"):
-        print("\npaused - press p again to resume (remember to pause the game too)")
-        time.sleep(5)
-        while not keyboard.is_pressed("p"):
+QUIT_CMDS = ("q", "quit", "stop", "exit")
+PAUSE_CMDS = ("p", "pause")
+RESUME_CMDS = ("p", "r", "c", "resume", "continue", "go")
+CONSOLE_HELP = "console commands (type + Enter in this window): p = pause, q = stop (saves resume.pt)"
+
+
+class ConsoleCommands:
+    """Commands typed into the training console, ended with Enter. Polled without blocking
+    (msvcrt), so no reader thread is left blocked on stdin at exit. Only keys typed while the
+    console has focus arrive here, so typing in other windows does nothing. Not a console
+    (stdin redirected, not Windows): never sees a command."""
+
+    def __init__(self):
+        try:
+            import msvcrt
+            self.msvcrt = msvcrt
+        except ImportError:
+            self.msvcrt = None
+        self.buf = ""
+        self.drain()
+
+    def drain(self):
+        """Drop keys typed before this process started (e.g. into the queue between two runs).
+        Done once at import, not at the first poll: the first poll comes only after the game
+        is connected and reset, and a command typed after the help line must not be lost."""
+        try:
+            while self.msvcrt is not None and self.msvcrt.kbhit():
+                self.msvcrt.getwch()
+        except Exception:
+            pass
+
+    def poll(self):
+        """The next complete line (stripped, lower case) or None."""
+        m = self.msvcrt
+        if m is None:
+            return None
+        while m.kbhit():
+            ch = m.getwch()
+            if ch in ("\x00", "\xe0"):          # arrow / function key: second half follows
+                m.getwch()
+            elif ch in ("\r", "\n"):
+                line, self.buf = self.buf.strip().lower(), ""
+                print()
+                return line
+            elif ch == "\x08":
+                if self.buf:
+                    self.buf = self.buf[:-1]
+                    print("\b \b", end="", flush=True)
+            elif ch == "\x1b":                   # Esc: clear what was typed
+                self.buf = ""
+            elif ch.isprintable():
+                self.buf += ch
+                print(ch, end="", flush=True)
+        return None
+
+    def wait_line(self):
+        while True:
+            line = self.poll()
+            if line is not None:
+                return line
             time.sleep(0.05)
-        print("resumed")
-        time.sleep(1)
+
+
+_console = ConsoleCommands()
+
+
+def check_pause_or_quit(global_keys=True):
+    """Returns True if the user asked to quit. Typed into the console + Enter: q = quit,
+    p = pause (then p / r + Enter = resume, q + Enter = quit). With global_keys (screen backend:
+    the game window has the focus, so the console gets no keys) the old global hotkeys work too:
+    q = quit, p = pause/resume. The mod backend leaves them off: the game does not need the focus,
+    and a global q would stop the run whenever q is typed in any window."""
+    cmd = _console.poll()
+    if global_keys:
+        import keyboard
+        if keyboard.is_pressed("q"):
+            return True
+        if keyboard.is_pressed("p"):
+            print("\npaused - press p again to resume (remember to pause the game too)")
+            time.sleep(5)
+            while not keyboard.is_pressed("p"):
+                time.sleep(0.05)
+            print("resumed")
+            time.sleep(1)
+            return False
+    if cmd is None or cmd == "":
+        return False
+    if cmd in QUIT_CMDS:
+        print("stop requested")
+        return True
+    if cmd in PAUSE_CMDS:
+        print("paused - type p (or r) + Enter to resume, q + Enter to stop"
+              + (" (remember to pause the game too)" if global_keys else ""))
+        while True:
+            cmd = _console.wait_line()
+            if cmd in QUIT_CMDS:
+                print("stop requested")
+                return True
+            if cmd in RESUME_CMDS:
+                print("resumed")
+                return False
+            if cmd:
+                print("unknown command %r - p/r = resume, q = stop" % cmd)
+    print("unknown command %r - %s" % (cmd, CONSOLE_HELP))
     return False
+
+
+def key_check_for(backend):
+    """The check_keys callable for a backend: mod = console commands only (see check_pause_or_quit)."""
+    if backend == "mod":
+        return lambda: check_pause_or_quit(global_keys=False)
+    return check_pause_or_quit
 
 
 def episode_outcome(res, glitch, truncated):
@@ -1005,6 +1126,10 @@ def fit_console(line):
     refresh prints a new line instead of overwriting the old one."""
     import shutil
     width = max(40, shutil.get_terminal_size((120, 30)).columns - 1)
+    typed = _console.buf   # a command being typed: shown at the end, or the refresh would hide it
+    if typed:
+        tail = "  > " + typed[-30:]
+        return line[:width - len(tail)].ljust(width - len(tail)) + tail
     return line[:width].ljust(width)
 
 
@@ -1089,7 +1214,8 @@ def list_snapshots(run_dir):
 RESUME_KEYS = ("double", "per", "dueling", "seed", "max_episode_steps", "batch_size", "gamma",
                "eps_start", "eps_end", "eps_decay", "beta_start", "beta_end", "beta_decay", "tau", "lr",
                "min_prob", "alpha", "capacity", "train_every", "best_window", "game_speed",
-               "reward", "reward_lambda", "reward_win_bonus", "enrage_start_prob", "enrage_start_frac")
+               "reward", "reward_lambda", "reward_win_bonus", "enrage_start_prob", "enrage_start_frac",
+               "backend")
 
 
 def resume_diff(old, cfg):

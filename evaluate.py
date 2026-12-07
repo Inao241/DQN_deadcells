@@ -63,6 +63,7 @@ def build_parser():
     p.add_argument("--game-speed", type=float, default=None,
                    help="default: the speed the run was trained at (2.0 for --random), 1.0 for --human; 0 = don't touch")
     C.add_guard_args(p)
+    C.add_backend_args(p, default=None)   # None: the run's own backend (screen for --random / --human)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-resize-window", action="store_true")
     return p
@@ -187,6 +188,7 @@ def _prepare_resume(run_dir, meta, fresh, tag=""):
     elif rows and os.path.exists(meta_path):
         with open(meta_path) as f:
             old = json.load(f)
+        old.setdefault("backend", C.LEGACY_CONFIG["backend"])   # evals from before the mod env
         diff = [k for k in meta if old.get(k) != meta[k]]
         if diff:
             reason = "settings changed: " + ", ".join("%s %r -> %r" % (k, old.get(k), meta[k]) for k in diff)
@@ -213,7 +215,6 @@ def main(argv=None, session_factory=None, check_keys=None):
     os.makedirs(args.run_dir, exist_ok=True)
     C.seed_everything(args.seed)
     random.seed(args.seed)
-    check_keys = check_keys or C.check_pause_or_quit
 
     learner = None
     agent_kind = "random" if args.random else ("human" if args.human else "model")
@@ -231,8 +232,11 @@ def main(argv=None, session_factory=None, check_keys=None):
         rcfg = {k: cfg.get(k, C.LEGACY_CONFIG[k]) for k in rcfg}
     if args.reward is not None:
         rcfg["reward"] = args.reward
+    if args.backend is None:
+        args.backend = cfg.get("backend", C.LEGACY_CONFIG["backend"]) if learner else "screen"
+    check_keys = check_keys or C.key_check_for(args.backend)
 
-    meta = dict(agent=agent_kind, checkpoint=args.checkpoint if learner else "",
+    meta = dict(agent=agent_kind, backend=args.backend, checkpoint=args.checkpoint if learner else "",
                 eps=args.eps if agent_kind == "model" else None, game_speed=args.game_speed,
                 max_episode_steps=args.max_episode_steps, python_exe=sys.executable, step_log=1, **rcfg)
     names = eval_names(args.tag)
@@ -252,8 +256,7 @@ def main(argv=None, session_factory=None, check_keys=None):
     dmg = C.DamageRecorder(args.run_dir, names["dmg"],
                            frame_prob=0.0 if args.no_frames else 1.0, prefix=names["prefix"])
     steps = C.StepRecorder(args.run_dir, names["steps"], names["boss"])
-    session = (session_factory or (lambda: C.GameSession(
-        resize_window=not args.no_resize_window, game_speed=args.game_speed, **rcfg)))()
+    session = (session_factory or (lambda: C.make_session(args, **rcfg)))()
     if agent_kind == "human":
         session = _HumanSession(session, args.human_poll_s)
 

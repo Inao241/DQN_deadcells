@@ -80,9 +80,14 @@ def speed_mismatches(queue, root, speed):
     return bad
 
 
+BACKEND_ARGS = []  # --backend / --mod-port, passed on to every train / eval command
+
+
 def run(cmd, root, marker):
     """Run one step. `marker` (DONE / EVAL_DONE) is only written when the step really
     finished, so a crash while Python shuts down afterwards does not stop the queue."""
+    if cmd[1] in ("train_ablation.py", "evaluate.py"):
+        cmd = cmd + BACKEND_ARGS
     log("RUN " + " ".join(cmd), root)
     t0 = time.time()
     code = subprocess.call(cmd)
@@ -112,11 +117,15 @@ def main():
                    help="1 = put the random baseline eval at the END of the queue instead of first")
     p.add_argument("--game-speed", type=float, default=2.0, help="0 = don't touch (e.g. using Cheat Engine)")
     p.add_argument("--runs-root", default="runs")
+    p.add_argument("--backend", default="screen", choices=["screen", "mod"],
+                   help="mod = lockstep env via the RLBridge mod (game started with dcmod/rebuild_and_launch.ps1)")
+    p.add_argument("--mod-port", type=int, default=5555)
     p.add_argument("--plan", action="store_true", help="print the queue and exit")
     p.add_argument("--expect-player-hp", type=int, default=0,
                    help="player max HP every episode must start with, e.g. 15482 (0 = each run checks against its own first episode)")
     p.add_argument("--extra", default="", help='extra args passed to train_ablation.py, e.g. "--damage-frame-prob 0.05"')
     args = p.parse_args()
+    BACKEND_ARGS[:] = ["--backend", args.backend, "--mod-port", str(args.mod_port)]
     os.chdir(os.path.dirname(os.path.abspath(__file__)))  # paths below are relative to this folder
     os.makedirs(args.runs_root, exist_ok=True)
     py = sys.executable
