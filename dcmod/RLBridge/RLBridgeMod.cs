@@ -20,6 +20,28 @@
 //           that part is black). Each captured frame: crop, gray, bilinear resize to size x size.
 //   {"cmd":"rawshot","path":"C:/x.rgba"}     -> 1 rendered frame, its full back buffer saved as raw
 //           RGBA rows (top row first); returns w, h. For calibrating the crop.
+//
+// For the full-run agent (fullrun/), no frames run:
+//   {"cmd":"map"}          -> current level: wid, hei, seeds, "coll" / "room" = base64 of wid*hei
+//                             little-endian int32 (collision bits / room index per cell, row-major),
+//                             rooms, platforms, next levels (with their rune gates)
+//   {"cmd":"levels"}       -> every level of the game data: id, name, depth, next levels
+//   {"cmd":"hash"}         -> FNV-1a hash of hero + entity positions, speeds and HP (determinism tests)
+//   {"cmd":"seed","seed":123|null,"level":456} -> run seed (GameData.gameSeed) and, if "level" is
+//                             given, the level seed (loadMainLevel's forcedSeed) forced on every
+//                             main-level load; null = the game's own. Cleared when the client disconnects.
+//   {"cmd":"reseed","seed":N}      -> reseed the game's global random generator, restart the
+//                             frame counter / Game.ftime from fixed values, hero facing right at
+//                             rest: the anchor of a replay
+//   "seed" with "clock": true also runs game frames (and commands) on a lockstep wall clock
+//   (hl_sys_time patched) while the level seed is set: needed for identical replays. Off by
+//   default: the real clock, as before (the boss-fight env never turns it on).
+//   {"cmd":"place","cx":10,"cy":20} -> hero put on that cell, speed zero; returns the state
+//   {"cmd":"difficulty","bc":1}    -> active boss cells for the levels loaded from now on; the
+//                             profile's own value comes back when the client disconnects
+//   {"cmd":"fullstate","on":true}  -> hero in every state reply gets dx, dy, ground, climb, cells.
+//                             Off again when the client disconnects.
+//   "entities" also gives index, HP, alive, mob / elite, and an exit's destination and lock.
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -32,6 +54,8 @@ using dc.pr;
 using ModCore.Mods;
 using ModCore.Utilities;
 using Math = System.Math;
+// a row of the "level" sheet of the game data (also LevelMap.infos)
+using LevelInfo = Hashlink.Virtuals.virtual_baseLootLevel_biome_bonusTripleScrollAfterBC_cellBonus_dlc_doubleUps_eliteRoomChance_eliteWanderChance_flagsProps_group_icon_id_index_loreDescriptions_mapDepth_minGold_mobDensity_mobs_name_nextLevels_parallax_props_quarterUpsBC3_quarterUpsBC4_specificLoots_specificSubBiome_transitionTo_tripleUps_worldDepth_;
 
 namespace RLBridge
 {
@@ -50,6 +74,12 @@ namespace RLBridge
         readonly HashSet<int> pressed = new();   // virtual keys currently held
         Behemoth boss;                           // last Concierge spawned
         int deaths;                              // training-mode deaths (Hero.deathRespawn calls)
+        volatile bool resetSession;              // client gone: clear the per-client settings below
+        int? wantSeed;                           // "seed": run seed forced on main-level loads
+        int? wantLevelSeed;                      // "seed" "level": forcedSeed of main-level loads
+        bool wantClock;                          // "seed" "clock": lockstep wall clock (opt-in)
+        int? origBossRune;                       // "difficulty": the profile's value, put back on disconnect
+        bool fullState;                          // "fullstate": extra hero fields in State()
 
         // An "act" whose rendered frames are still running: Boot.mainLoop (the only path that
         // renders) may run once per OS loop iteration, so each captured frame takes one call.
@@ -97,6 +127,27 @@ namespace RLBridge
             {
                 if (clientConnected) { Trace("tpHeroBackToTraining skipped"); return; }
                 orig(self);
+            };
+            // "seed": every level of a run is generated from GameData.gameSeed; set it before the
+            // level is built so the same seed gives the same level.
+            Hook_Game.loadMainLevel += (orig, self, cine, id, activate, forcedSeed) =>
+            {
+                if (wantSeed is int s && self.data != null)
+                {
+                    self.data.gameSeed = s;
+                    Trace("loadMainLevel " + id + ": gameSeed forced to " + s);
+                }
+                // gameSeed alone is not enough: the map seed was gameSeed + 1, then + 2 on the next
+                // load of the same level. A level seed is passed as the game's own forcedSeed.
+                if (wantLevelSeed is int ls)
+                {
+                    forcedSeed = ls;
+                    // the global generator too (sub-cell spawn offsets, mob HP, mob AI), see SeedHaxeRandom
+                    try { SeedHaxeRandom(ls); }
+                    catch (Exception e) { Logger.Warning("RLBridge: could not seed the Haxe random generator: {e}", e.Message); }
+                    ResetClock(self);
+                }
+                orig(self, cine, id, activate, forcedSeed);
             };
             // Level-change log (DC_RL_TRACE=1): which transitions the game runs, in which frame.
             if (Environment.GetEnvironmentVariable("DC_RL_TRACE") == "1")
@@ -147,6 +198,7 @@ namespace RLBridge
         {
             var t = dc.hxd.Timer.Class;
             t.frameCount = t.frameCount + 1;
+            virtFrame = t.frameCount;
             double dt = 1.0 / t.wantedFPS;
             t.elapsedTime = dt;
             t.currentDT = dt;
@@ -159,6 +211,14 @@ namespace RLBridge
 
         void OnMainLoop(Hook_Boot.orig_mainLoop orig, Boot self)
         {
+            // before any request of a client that connected since is handled
+            if (resetSession)
+            {
+                resetSession = false; wantSeed = null; wantLevelSeed = null; wantClock = false; fullState = false;
+                SetLockstepClock(false);
+                if (origBossRune is int br && Game.Class.ME?.user is { } u) u.bossRuneActivated = br;
+                origBossRune = null;
+            }
             if (!clientConnected)
             {
                 job = null;
@@ -193,6 +253,7 @@ namespace RLBridge
             }
             // Lockstep: no frame without a command. Returning lets the system loop pump OS events.
             if (!requests.TryTake(out var req, 2)) return;
+            inCommand = true;   // what a command reads from the game, it reads at game time
             try
             {
                 if (req.Body.GetProperty("cmd").GetString() == "act")
@@ -202,6 +263,7 @@ namespace RLBridge
                 else req.Reply = Handle(req.Body, orig, self);
             }
             catch (Exception e) { job = null; req.Reply = JsonSerializer.Serialize(new { error = e.ToString() }); }
+            finally { inCommand = false; }
             req.Done.Set();
         }
 
@@ -268,26 +330,31 @@ namespace RLBridge
         bool syncScene = true;
         void LogicFrame(Boot self)
         {
-            AdvanceTimer();
-            double dt = dc.hxd.Timer.Class.dt;
-            self.update(dt);
-            if (!syncScene) return;
-            var s2d = self.s2d;
-            s2d.setElapsedTime(dt);
-            var ctx = s2d.ctx;
-            ctx.engine = self.engine;
-            ctx.frame = ctx.frame + 1;
-            ctx.time = ctx.time + ctx.elapsedTime;
-            ctx.globalAlpha = s2d.alpha;
-            s2d.sync(ctx);
+            inFrame = true;
+            try
+            {
+                AdvanceTimer();
+                double dt = dc.hxd.Timer.Class.dt;
+                self.update(dt);
+                if (!syncScene) return;
+                var s2d = self.s2d;
+                s2d.setElapsedTime(dt);
+                var ctx = s2d.ctx;
+                ctx.engine = self.engine;
+                ctx.frame = ctx.frame + 1;
+                ctx.time = ctx.time + ctx.elapsedTime;
+                ctx.globalAlpha = s2d.alpha;
+                s2d.sync(ctx);
+            }
+            finally { inFrame = false; }
         }
 
         void RunRenderedFrame(ActJob j, Hook_Boot.orig_mainLoop orig, Boot self)
         {
             SetKeys(j.Keys[j.Next]);
-            fixedTimer = true;
+            fixedTimer = true; inFrame = true;
             try { orig(self); }
-            finally { fixedTimer = false; }
+            finally { fixedTimer = false; inFrame = false; }
             if (j.Capture > 0) Capture();   // throws -> the act replies with the error
             j.Next++;
         }
@@ -387,9 +454,9 @@ namespace RLBridge
                     // (timer + events + update + render).
                     for (int i = 0; i < frames - 1; i++)
                         LogicFrame(self);
-                    fixedTimer = true;
+                    fixedTimer = true; inFrame = true;
                     try { orig(self); }
-                    finally { fixedTimer = false; }
+                    finally { fixedTimer = false; inFrame = false; }
                     return State(sw.Elapsed.TotalMilliseconds);
                 }
                 case "obs":
@@ -400,9 +467,9 @@ namespace RLBridge
                 case "rawshot":
                 {
                     string path = body.GetProperty("path").GetString();
-                    fixedTimer = true;
+                    fixedTimer = true; inFrame = true;
                     try { orig(self); }
-                    finally { fixedTimer = false; }
+                    finally { fixedTimer = false; inFrame = false; }
                     rawPath = path;
                     try { Capture(); }
                     finally { rawPath = null; }
@@ -414,16 +481,60 @@ namespace RLBridge
                 case "doors":
                     return Doors();
                 case "entities":
+                    return Entities();
+                case "map":
+                    return MapDump();
+                case "levels":
+                    return Levels();
+                case "hash":
+                    return HashState();
+                case "seed":
                 {
-                    // Every entity of the current level: proxy class name and cell position.
-                    var lvl = Game.Class.ME?.hero?._level;
-                    var list = new List<object>();
-                    if (lvl != null)
-                        for (int i = 0; i < lvl.entities.length; i++)
-                            if (As<Entity>(lvl.entities.array[i]) is { } e)
-                                list.Add(new { cls = e.GetType().Name, cx = e.cx, cy = e.cy });
-                    return JsonSerializer.Serialize(new { level = LevelId(), entities = list });
+                    var v = body.GetProperty("seed");
+                    wantSeed = v.ValueKind == JsonValueKind.Number ? v.GetInt32() : null;
+                    wantLevelSeed = body.TryGetProperty("level", out var lv) && lv.ValueKind == JsonValueKind.Number ? lv.GetInt32() : null;
+                    // "clock": true = lockstep wall clock (needed for identical replays; see
+                    // SysTimeHook). Default: the real clock.
+                    wantClock = body.TryGetProperty("clock", out var ck) && ck.ValueKind == JsonValueKind.True;
+                    SetLockstepClock(wantLevelSeed != null && wantClock);
+                    return JsonSerializer.Serialize(new { seed = wantSeed, level = wantLevelSeed, clock = virtualTime, gameSeed = Game.Class.ME?.data?.gameSeed });
                 }
+                case "reseed":
+                    // {"cmd":"reseed","seed":N}: reseed the Haxe generator and restart the frame
+                    // counter / Game.ftime now. A level load takes a varying number of frames, so
+                    // a replay anchors here, after the load.
+                    SeedHaxeRandom(body.GetProperty("seed").GetInt32());
+                    ResetClock(Game.Class.ME ?? throw new InvalidOperationException("reseed: no game"));
+                    // The hero object outlives a level load: the facing of the last replay's end
+                    // came along (2026-12-08: dir 1 / -1 at the anchor, a Rat then moved a frame
+                    // apart). Facing right, at rest.
+                    if (Game.Class.ME.hero is { } rh) { rh.dir = 1; rh.dx = 0; rh.dy = 0; }
+                    return State(0);
+                case "place":
+                {
+                    // {"cmd":"place","cx":..,"cy":..}: put the hero on a cell (feet at the bottom of
+                    // it), speed zero. "goto" from training mode leaves him at (0, 0) in most levels.
+                    var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("place: no hero");
+                    hero.setPosCase(body.GetProperty("cx").GetInt32(), body.GetProperty("cy").GetInt32(), 0.5, 1.0);
+                    hero.dx = 0; hero.dy = 0;
+                    return State(0);
+                }
+                case "difficulty":
+                {
+                    // {"cmd":"difficulty","bc":1}: active boss cells (User.bossRuneActivated) for the
+                    // levels loaded from now on. The user profile is saved by the game, so the
+                    // value it had is put back when the client disconnects. No "bc" = just read.
+                    var user = Game.Class.ME?.user ?? throw new InvalidOperationException("difficulty: no game");
+                    if (body.TryGetProperty("bc", out var bc))
+                    {
+                        origBossRune ??= user.bossRuneActivated;
+                        user.bossRuneActivated = bc.GetInt32();
+                    }
+                    return JsonSerializer.Serialize(new { bc = user.bossRuneActivated, difficulty = user.br_getDifficulty(), saved = origBossRune });
+                }
+                case "fullstate":
+                    fullState = body.GetProperty("on").GetBoolean();
+                    return JsonSerializer.Serialize(new { fullstate = fullState });
                 case "goto":
                 {
                     // Load a level by its map id (what a door does), hero fully healed first.
@@ -617,6 +728,184 @@ namespace RLBridge
             return null;
         }
 
+        // Std.random and Math.random draw from one global generator of the Hashlink runtime
+        // (Std.rnd, seeded from the clock at startup). With only the level seed fixed, two loads of
+        // the same level differed in every entity's sub-cell offset and in mob HP, and mob AI
+        // (a Rat's wandering) diverged a few steps into a replay. Hooking Math.random / Std.random
+        // fixed the spawn offsets but not the AI: callers that reach the native directly bypass
+        // the hooks. So the generator itself is reseeded (libhl's hl_rnd_set_seed) at each
+        // main-level load while a level seed is set.
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern IntPtr GetModuleHandleW(string name);
+        static IntPtr rndSetSeed;
+
+        static unsafe void SeedHaxeRandom(int seed)
+        {
+            if (rndSetSeed == IntPtr.Zero)
+            {
+                var lib = GetModuleHandleW("libhl.dll");
+                if (lib == IntPtr.Zero) throw new InvalidOperationException("libhl.dll not loaded");
+                rndSetSeed = System.Runtime.InteropServices.NativeLibrary.GetExport(lib, "hl_rnd_set_seed");
+            }
+            var rnd = dc.Std.Class.rnd;
+            if (rnd == IntPtr.Zero) throw new InvalidOperationException("Std.rnd not initialised");
+            ((delegate* unmanaged[Cdecl]<IntPtr, int, void>)rndSetSeed)(rnd, seed);
+        }
+
+        // With the generator reseeded, a replay in a fight still diverged (a Rat's wandering, a few
+        // steps in): the frame counter and Game.ftime keep counting across loads, and timed
+        // decisions depend on them. A seeded load starts them from fixed values. Key stamps are
+        // frame numbers, so every key is released and its stamp cleared first (a stale stamp
+        // could otherwise read as "pressed" once the counter goes back).
+        const int SeededFrameBase = 1000;
+        const int SeededProcessIdBase = 1 << 30;
+
+        // Wall-clock time (Sys.time / haxe.Timer.stamp, the native hl_sys_time) still differed
+        // between replays: same inputs gave a different jump height and mobs offset by 0.1 cell.
+        // The game runs in the Hashlink JIT, which calls libhl's hl_sys_time directly, so the
+        // function itself is patched (a 12-byte absolute jump to SysTimeHook). While a level seed
+        // is set it returns lockstep time (start + frame / 60) inside lockstep frames, else real
+        // time from a Stopwatch, continuing the clock the game had. The patch is in only while a
+        // level seed is set (SetLockstepClock), level loads included: with real time during the
+        // load and lockstep time only from "reseed" on, replays diverged again (state the game
+        // derives from measured frame times outlives the load). Without it a replay with a fight
+        // diverged after 4 steps (hero included); with it, 3 replays of 300 steps were identical.
+        static double sysTimeBase;
+        static System.Diagnostics.Stopwatch sysClock;
+        static volatile bool virtualTime;
+        static volatile int virtFrame;
+        static bool sysTimePatched;
+        // Lockstep time = clockBase + (virtFrame - frameBase) / 60. It never goes back: the game
+        // keeps absolute wall-clock deadlines across a load (the hero's controller is suspended
+        // until one), and moving the clock back (2026-12-08: to start + 1000 / 60 at every seeded
+        // load) held the hero locked for that much longer, and after the client left the game hung
+        // in a JIT loop. A reset moves it on to the next whole second instead: the real clock
+        // (~1.8e9 s) is in [2^30, 2^31), where a double has 2^-22 s steps, so for any whole-second
+        // base clockBase + k / 60 rounds the same way and replays see bit-identical frame times.
+        static double clockBase;
+        static int frameBase;
+        static double lockstepEnd;   // lockstep time when it was last turned off
+        static double RealTime() => sysTimeBase + sysClock.Elapsed.TotalSeconds;
+        static double LockstepTime() => clockBase + (virtFrame - frameBase) / 60.0;
+        // Only the game frames that lockstep runs see lockstep time. Outside them (the engine's
+        // own loop and frame pacing, other threads) the clock must keep moving: with lockstep
+        // time everywhere the second level load hung and frames got ~3x slower.
+        [ThreadStatic] static bool inFrame;
+        // Command handling (on the game thread, between frames) reads game time too. Found
+        // 2026-12-08: a level load pumps ~2500 lockstep frames (~40 s of game time in ~2 s), the
+        // hero's controller is suspended until an absolute game time, and "state" checked
+        // controlsLocked against real time: the hero read as locked for another ~80 s of real
+        // time, which looked like a hung load ("goto" gave up after 6000 frames).
+        [ThreadStatic] static bool inCommand;
+
+        [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+        static double SysTimeHook() => virtualTime && (inFrame || inCommand) ? LockstepTime() : RealTime();
+
+        // Lockstep time restarts at the next whole second after both clocks, at frame newFrame.
+        static void AdvanceClockBase(int newFrame)
+        {
+            if (sysClock == null) return;   // never patched
+            double now = Math.Max(RealTime(), lockstepEnd);
+            if (virtualTime) now = Math.Max(now, LockstepTime());
+            clockBase = Math.Floor(now) + 1;
+            frameBase = newFrame;
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern bool VirtualProtect(IntPtr addr, UIntPtr size, uint prot, out uint old);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern bool FlushInstructionCache(IntPtr process, IntPtr addr, UIntPtr size);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern IntPtr GetCurrentProcess();
+
+        // The patch stays in only while lockstep time is on: with it in and real time served by
+        // SysTimeHook, frames ran ~6x slower (34 s instead of 6 s for 3600 frames), which a later
+        // boss-fight client in the same game process must not get. Off = original bytes back.
+        static IntPtr sysTimeFn;
+        static byte[] sysTimeOrig, sysTimePatch;
+
+        static void WriteCode(IntPtr target, byte[] code)
+        {
+            if (!VirtualProtect(target, (UIntPtr)code.Length, 0x40 /* PAGE_EXECUTE_READWRITE */, out uint old))
+                throw new InvalidOperationException("VirtualProtect failed");
+            System.Runtime.InteropServices.Marshal.Copy(code, 0, target, code.Length);
+            VirtualProtect(target, (UIntPtr)code.Length, old, out _);
+            FlushInstructionCache(GetCurrentProcess(), target, (UIntPtr)code.Length);
+        }
+
+        unsafe void SetLockstepClock(bool on)
+        {
+            if (virtualTime) lockstepEnd = LockstepTime();
+            virtualTime = false;
+            if (!sysTimePatched)
+            {
+                if (!on) return;
+                sysTimePatched = true;   // tried once; on failure the clock just stays real
+                var lib = GetModuleHandleW("libhl.dll");
+                if (lib == IntPtr.Zero) { Logger.Warning("RLBridge: libhl.dll not loaded, wall clock not virtualised"); return; }
+                var target = System.Runtime.InteropServices.NativeLibrary.GetExport(lib, "hl_sys_time");
+                byte* p = (byte*)target;
+                // a jump thunk would be shorter than the patch: leave it alone
+                if (p[0] == 0xE9 || p[0] == 0xEB || (p[0] == 0xFF && p[1] == 0x25))
+                {
+                    Logger.Warning("RLBridge: hl_sys_time starts with a jump ({b:x2}), wall clock not virtualised", p[0]);
+                    return;
+                }
+                sysTimeBase = ((delegate* unmanaged[Cdecl]<double>)target)();
+                sysClock = System.Diagnostics.Stopwatch.StartNew();
+                delegate* unmanaged[Cdecl]<double> hook = &SysTimeHook;
+                var code = new byte[12];
+                code[0] = 0x48; code[1] = 0xB8;                       // mov rax, imm64
+                BitConverter.GetBytes((long)(IntPtr)hook).CopyTo(code, 2);
+                code[10] = 0xFF; code[11] = 0xE0;                     // jmp rax
+                sysTimeOrig = new byte[12];
+                System.Runtime.InteropServices.Marshal.Copy(target, sysTimeOrig, 0, 12);
+                sysTimePatch = code;
+                sysTimeFn = target;
+            }
+            if (sysTimeFn == IntPtr.Zero) return;
+            if (on) AdvanceClockBase(virtFrame);
+            try { WriteCode(sysTimeFn, on ? sysTimePatch : sysTimeOrig); }
+            catch (Exception e) { Logger.Warning("RLBridge: hl_sys_time {what} failed: {e}", on ? "patch" : "restore", e.Message); return; }
+            virtualTime = on;
+            if (!on)
+            {
+                // The game stamps hxd.Timer.lastTimeStamp itself (Timer.skip after a level load), in
+                // lockstep time, which runs ahead of the real clock. The first free-running
+                // Timer.update then got a negative dt, and an angle went to -infinity: the game hung
+                // in its angle-wrapping loop (2026-12-08, every time after a clock session). Restart
+                // the timer from the real clock.
+                var t = dc.hxd.Timer.Class;
+                t.lastTimeStamp = ((delegate* unmanaged[Cdecl]<double>)sysTimeFn)();
+                double dt = 1.0 / t.wantedFPS;
+                t.elapsedTime = dt; t.currentDT = dt; t.dt = dt;
+            }
+            Trace("hl_sys_time " + (on ? "patched (lockstep clock)" : "restored"));
+        }
+
+        void ResetClock(Game g)
+        {
+            var arr = dc.hxd.Key.Class.keyPressed;
+            for (int k = 0; arr != null && k < arr.length; k++) Write(arr, k, 0);
+            pressed.Clear();
+            AdvanceClockBase(SeededFrameBase);   // before virtFrame changes: "now" is read from it
+            dc.hxd.Timer.Class.frameCount = SeededFrameBase;
+            virtFrame = SeededFrameBase;
+            g.ftime = 0;
+            dc.libs.Process.Class.UNIQ_ID = SeededProcessIdBase;
+            Trace("clock reset for a seeded load");
+        }
+
+        // Game-data rows (CastleDB) come back as dynamic objects (HaxeDynObj), which do not cast to
+        // the virtual proxy type: view them through it instead.
+        static T AsVirtual<T>(object o) where T : HaxeProxy.Runtime.HaxeVirtual
+        {
+            if (As<T>(o) is { } t) return t;
+            if (o is HaxeProxy.Runtime.HaxeProxyBase pb)
+                try { return pb.ToVirtual<T>(); } catch { }
+            return null;
+        }
+
         // Training boss doors in the current level: where they lead and which boss.
         string Doors()
         {
@@ -632,6 +921,129 @@ namespace RLBridge
                 }
             }
             return JsonSerializer.Serialize(new { level = LevelId(), doors = list });
+        }
+
+        // ------------------------------------------------------------ full-run agent queries
+
+        // Every entity of the current level. "i" is the index in Level.entities (stable only while
+        // no entity is added or removed). cls / cx / cy as before; the rest added for fullrun/.
+        static string Entities()
+        {
+            var lvl = Game.Class.ME?.hero?._level;
+            var list = new List<object>();
+            if (lvl != null)
+                for (int i = 0; i < lvl.entities.length; i++)
+                {
+                    if (As<Entity>(lvl.entities.array[i]) is not { } e) continue;
+                    var m = e as dc.en.Mob;
+                    var x = e as dc.en.inter.Exit;
+                    bool alive;
+                    try { alive = !e.destroyed && e.isAlive(); } catch { alive = !e.destroyed; }
+                    list.Add(new
+                    {
+                        i, cls = e.GetType().Name, cx = e.cx, cy = e.cy, xr = e.xr, yr = e.yr,
+                        life = e.life, maxLife = e.maxLife, alive,
+                        mob = m != null, elite = m?.elite,
+                        dest = x?.destLevel?.ToString(), locked = x?.locked,
+                    });
+                }
+            return JsonSerializer.Serialize(new { level = LevelId(), entities = list });
+        }
+
+        static unsafe string B64Ints(dc.hl.types.ArrayBytes_Int arr, int n)
+        {
+            if (arr == null) return null;
+            n = Math.Min(n, arr.length);
+            var bytes = new byte[n * 4];
+            System.Runtime.InteropServices.Marshal.Copy(arr.bytes, bytes, 0, bytes.Length);
+            return Convert.ToBase64String(bytes);
+        }
+
+        static List<object> NextLevels(dc.hl.types.ArrayObj next)
+        {
+            var l = new List<object>();
+            for (int i = 0; next != null && i < next.length; i++)
+                if (AsVirtual<Hashlink.Virtuals.virtual_gates_level_>(next.array[i]) is { } g)
+                    l.Add(new { level = g.level?.ToString(), gates = g.gates });
+            return l;
+        }
+
+        // The current level's map. Cells are row-major: index = cx + cy * wid.
+        string MapDump()
+        {
+            var game = Game.Class.ME;
+            var m = game?.hero?._level?.map ?? throw new InvalidOperationException("map: no level");
+            int w = m.wid, h = m.hei;
+            var rooms = new List<object>();
+            for (int i = 0; m.rooms != null && i < m.rooms.length; i++)
+                if (As<dc.level.Room>(m.rooms.array[i]) is { } r)
+                {
+                    var marks = new List<object>();
+                    for (int k = 0; r.markers != null && k < r.markers.length; k++)
+                        if (As<dc.level.Marker>(r.markers.array[k]) is { } mk)
+                            marks.Add(new { kind = mk.kind?.ToString(), cx = mk.cx, cy = mk.cy, w = mk.width, h = mk.height, id = mk.customId?.ToString() });
+                    rooms.Add(new
+                    {
+                        id = r.id, x = r.x, y = r.y, wid = r.wid, hei = r.hei, type = r.rType?.ToString(),
+                        tpl = r.rTemplate?.ToString(), exit = r.exitLevel?.ToString(), parent = r.parent?.id,
+                        markers = marks,
+                    });
+                }
+            var plats = new List<object>();
+            for (int i = 0; m.platforms != null && i < m.platforms.length; i++)
+                if (As<dc.level.Platform>(m.platforms.array[i]) is { } p)
+                    plats.Add(new { left = p.left, wid = p.wid, walkY = p.walkY, collY = p.collY });
+            List<object> next = null;
+            try { next = NextLevels(m.infos?.nextLevels); } catch (Exception e) { Logger.Warning("RLBridge map: nextLevels {e}", e.Message); }
+            return JsonSerializer.Serialize(new
+            {
+                level = m.id?.ToString(), wid = w, hei = h, seed = m.seed, gameSeed = game.data?.gameSeed,
+                ncoll = m.collisions?.length, coll = B64Ints(m.collisions, w * h),
+                room = B64Ints(m.cellToRoom, w * h), rooms, platforms = plats, next,
+            });
+        }
+
+        // Every level of the game data ("level" sheet).
+        static string Levels()
+        {
+            var all = dc.Data.Class.level.all;
+            var list = new List<object>();
+            var bad = new HashSet<string>();
+            int n = all.get_length();
+            for (int i = 0; i < n; i++)
+            {
+                var o = all.getDyn(i);
+                if (AsVirtual<LevelInfo>(o) is { } r)
+                    list.Add(new { id = r.id?.ToString(), name = r.name?.ToString(), mapDepth = r.mapDepth, worldDepth = r.worldDepth, next = NextLevels(r.nextLevels) });
+                else bad.Add(o?.GetType().FullName ?? "null");
+            }
+            return JsonSerializer.Serialize(new { n, levels = list, uncast = bad });
+        }
+
+        // FNV-1a over what should be identical between two runs with the same seed and inputs:
+        // hero and every entity (array order): cell, sub-cell position, speed, HP. Not the frame
+        // counter, which keeps counting across resets.
+        static string HashState()
+        {
+            ulong hsh = 14695981039346656037UL;
+            void Mix(long v)
+            {
+                for (int k = 0; k < 8; k++) { hsh ^= (byte)(v >> (8 * k)); hsh *= 1099511628211UL; }
+            }
+            void MixE(Entity e)
+            {
+                Mix(e.cx); Mix(e.cy); Mix(BitConverter.DoubleToInt64Bits(e.xr)); Mix(BitConverter.DoubleToInt64Bits(e.yr));
+                Mix(BitConverter.DoubleToInt64Bits(e.dx)); Mix(BitConverter.DoubleToInt64Bits(e.dy)); Mix(e.life);
+            }
+            var hero = Game.Class.ME?.hero;
+            var lvl = hero?._level;
+            int n = 0;
+            string heroHash = null;
+            if (hero != null) { MixE(hero); heroHash = hsh.ToString("x16"); }
+            if (lvl != null)
+                for (int i = 0; i < lvl.entities.length; i++)
+                    if (As<Entity>(lvl.entities.array[i]) is { } e) { MixE(e); n++; }
+            return JsonSerializer.Serialize(new { frame = dc.hxd.Timer.Class.frameCount, level = LevelId(), hash = hsh.ToString("x16"), hero = heroHash, n });
         }
 
         static string LevelId()
@@ -652,10 +1064,23 @@ namespace RLBridge
                 ms,
                 level = LevelId(),
                 deaths,
-                hero = hero == null ? null : new { life = hero.life, maxLife = hero.maxLife, cx = hero.cx, cy = hero.cy, xr = hero.xr, yr = hero.yr, dir = hero.dir, locked = HeroLocked(hero) },
+                hero = hero == null ? null : fullState ? FullHero(hero) : new { life = hero.life, maxLife = hero.maxLife, cx = hero.cx, cy = hero.cy, xr = hero.xr, yr = hero.yr, dir = hero.dir, locked = HeroLocked(hero) },
                 cine = game?.curCine?.GetType().Name,
                 boss = !bossOk ? null : new { life = b.life, maxLife = b.maxLife, cx = b.cx, cy = b.cy, xr = b.xr, yr = b.yr, dir = b.dir },
             });
+        }
+
+        // State's hero with "fullstate" on: the short fields plus speed (cells per frame at 60 fps),
+        // distance to the ground in cells (0 = standing), climbing (ledge / ladder) and cells.
+        static object FullHero(Hero h)
+        {
+            double ground;
+            try { ground = h.distToGroundCase(); } catch { ground = -1; }
+            return new
+            {
+                life = h.life, maxLife = h.maxLife, cx = h.cx, cy = h.cy, xr = h.xr, yr = h.yr, dir = h.dir,
+                locked = HeroLocked(h), dx = h.dx, dy = h.dy, ground, climb = h.climbPhase, cells = h.cells,
+            };
         }
 
         static bool HeroLocked(Hero h)
@@ -694,6 +1119,7 @@ namespace RLBridge
                 {
                     clientConnected = false;
                     backToFreeRun = true;
+                    resetSession = true;
                     Logger.Information("RLBridge: client disconnected");
                 }
             }

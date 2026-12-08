@@ -20,3 +20,6 @@ dcmod/game_api_index.txt
 dcmod/**/bin/
 dcmod/**/obj/
 dcmod/obs_check/
+
+# fullrun: generated maps, renders and test results (python fullrun/mapdump.py, fullrun/tests/*)
+fullrun/out/
