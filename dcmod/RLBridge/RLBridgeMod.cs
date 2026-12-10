@@ -40,11 +40,14 @@
 //   {"cmd":"place","cx":10,"cy":20} -> hero put on that cell, speed zero; returns the state
 //   {"cmd":"difficulty","bc":1}    -> active boss cells for the levels loaded from now on; the
 //                             profile's own value comes back when the client disconnects
-//   {"cmd":"clearmobs"}            -> every mob of the level removed (navigation tests)
+//   {"cmd":"clearmobs","keep":[uid]} -> every mob of the level removed but those (navigation tests,
+//                             measuring one mob alone)
 //   {"cmd":"interact","i":idx}     -> the interact key aimed at entity idx (doors, items, exits):
 //                             only within 3 cells and if the game allows it; returns done
-//   {"cmd":"mobs","r":20}          -> live mobs within r cells of the hero: x, y, dir, dx, dy, life,
-//                             and "atk" = the attack being charged {id, f, max} or null
+//   {"cmd":"mobs","r":20}          -> live mobs within r cells of the hero: uid (stable; "i" is not),
+//                             x, y, dir, dx, dy, life,
+//                             and "atk" = the attack being charged {id, f, max} or null ("f"
+//                             counts down to the release); "shots" = grenades and bullets near him
 //   {"cmd":"fullstate","on":true}  -> hero in every state reply gets dx, dy, ground, climb, cells,
 //                             radius / hei (pixels) and grid (pixels per cell).
 //                             Off again when the client disconnects.
@@ -562,10 +565,14 @@ namespace RLBridge
                 {
                     // {"cmd":"clearmobs"}: remove every mob of the current level (destroy: no death,
                     // no drops). For navigation tests only.
+                    // "keep": uids (see "mobs") to leave alive, e.g. one mob for a measurement.
                     var lvl = Game.Class.ME?.hero?._level ?? throw new InvalidOperationException("clearmobs: no level");
+                    var keep = new HashSet<int>();
+                    if (body.TryGetProperty("keep", out var kv))
+                        foreach (var k in kv.EnumerateArray()) keep.Add(k.GetInt32());
                     int n = 0;
                     for (int i = 0; i < lvl.entities.length; i++)
-                        if (As<dc.en.Mob>(lvl.entities.array[i]) is { } mob && !mob.destroyed) { mob.destroy(); n++; }
+                        if (As<dc.en.Mob>(lvl.entities.array[i]) is { } mob && !mob.destroyed && !keep.Contains(mob.__uid)) { mob.destroy(); n++; }
                     return JsonSerializer.Serialize(new { removed = n });
                 }
                 case "mobs":
@@ -578,8 +585,17 @@ namespace RLBridge
                     double r = body.TryGetProperty("r", out var rv) ? rv.GetDouble() : 20;
                     double hx = hero.cx + hero.xr, hy = hero.cy + hero.yr;
                     var list = new List<object>();
+                    var shots = new List<object>();
                     for (int i = 0; i < lvl.entities.length; i++)
                     {
+                        if (As<Entity>(lvl.entities.array[i]) is { } pe && !pe.destroyed
+                            && (pe is dc.en.Grenade || pe is dc.en.Bullet))
+                        {
+                            double px = pe.cx + pe.xr, py = pe.cy + pe.yr;
+                            if (Math.Abs(px - hx) <= r && Math.Abs(py - hy) <= r)
+                                shots.Add(new { i, cls = pe.GetType().Name, x = px, y = py, dx = pe.dx, dy = pe.dy });
+                            continue;
+                        }
                         if (As<dc.en.Mob>(lvl.entities.array[i]) is not { } mob || mob.destroyed) continue;
                         bool alive;
                         try { alive = mob.isAlive(); } catch { alive = true; }
@@ -597,11 +613,11 @@ namespace RLBridge
                         catch { }
                         list.Add(new
                         {
-                            i, cls = mob.GetType().Name, x, y, dir = mob.dir, dx = mob.dx, dy = mob.dy,
+                            i, uid = mob.__uid, cls = mob.GetType().Name, x, y, dir = mob.dir, dx = mob.dx, dy = mob.dy,
                             life = mob.life, maxLife = mob.maxLife, elite = mob.elite, atk,
                         });
                     }
-                    return JsonSerializer.Serialize(new { hx, hy, mobs = list });
+                    return JsonSerializer.Serialize(new { hx, hy, mobs = list, shots });
                 }
                 case "fullstate":
                     fullState = body.GetProperty("on").GetBoolean();
