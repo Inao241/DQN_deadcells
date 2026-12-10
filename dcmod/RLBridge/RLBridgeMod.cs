@@ -24,7 +24,8 @@
 // For the full-run agent (fullrun/), no frames run:
 //   {"cmd":"map"}          -> current level: wid, hei, seeds, "coll" / "room" = base64 of wid*hei
 //                             little-endian int32 (collision bits / room index per cell, row-major),
-//                             rooms, platforms, next levels (with their rune gates)
+//                             rooms, platforms, next levels (with their rune gates), "colTypes"
+//                             (the collision value of each cell type: what the bits mean)
 //   {"cmd":"levels"}       -> every level of the game data: id, name, depth, next levels
 //   {"cmd":"hash"}         -> FNV-1a hash of hero + entity positions, speeds and HP (determinism tests)
 //   {"cmd":"seed","seed":123|null,"level":456} -> run seed (GameData.gameSeed) and, if "level" is
@@ -39,7 +40,13 @@
 //   {"cmd":"place","cx":10,"cy":20} -> hero put on that cell, speed zero; returns the state
 //   {"cmd":"difficulty","bc":1}    -> active boss cells for the levels loaded from now on; the
 //                             profile's own value comes back when the client disconnects
-//   {"cmd":"fullstate","on":true}  -> hero in every state reply gets dx, dy, ground, climb, cells.
+//   {"cmd":"clearmobs"}            -> every mob of the level removed (navigation tests)
+//   {"cmd":"interact","i":idx}     -> the interact key aimed at entity idx (doors, items, exits):
+//                             only within 3 cells and if the game allows it; returns done
+//   {"cmd":"mobs","r":20}          -> live mobs within r cells of the hero: x, y, dir, dx, dy, life,
+//                             and "atk" = the attack being charged {id, f, max} or null
+//   {"cmd":"fullstate","on":true}  -> hero in every state reply gets dx, dy, ground, climb, cells,
+//                             radius / hei (pixels) and grid (pixels per cell).
 //                             Off again when the client disconnects.
 //   "entities" also gives index, HP, alive, mob / elite, and an exit's destination and lock.
 using System.Collections.Concurrent;
@@ -532,6 +539,70 @@ namespace RLBridge
                     }
                     return JsonSerializer.Serialize(new { bc = user.bossRuneActivated, difficulty = user.br_getDifficulty(), saved = origBossRune });
                 }
+                case "interact":
+                {
+                    // {"cmd":"interact","i":idx}: what the interact key does, aimed at one entity
+                    // (the key picks the nearest interactive: next to a door it took an item off an
+                    // altar instead). Only within 3 cells of the hero, and only if the game allows it.
+                    var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("interact: no hero");
+                    var lvl = hero._level;
+                    int idx = body.GetProperty("i").GetInt32();
+                    if (idx < 0 || idx >= lvl.entities.length || As<Entity>(lvl.entities.array[idx]) is not { } e)
+                        throw new InvalidOperationException("interact: no entity " + idx);
+                    double dist = Math.Abs(e.cx + e.xr - hero.cx - hero.xr) + Math.Abs(e.cy + e.yr - hero.cy - hero.yr);
+                    bool can = false, done = false;
+                    if (dist <= 3)
+                    {
+                        try { can = e.canBeActivated(hero); } catch { can = false; }
+                        if (can) { e.onActivate(hero, false); done = true; }
+                    }
+                    return JsonSerializer.Serialize(new { i = idx, cls = e.GetType().Name, dist, can, done });
+                }
+                case "clearmobs":
+                {
+                    // {"cmd":"clearmobs"}: remove every mob of the current level (destroy: no death,
+                    // no drops). For navigation tests only.
+                    var lvl = Game.Class.ME?.hero?._level ?? throw new InvalidOperationException("clearmobs: no level");
+                    int n = 0;
+                    for (int i = 0; i < lvl.entities.length; i++)
+                        if (As<dc.en.Mob>(lvl.entities.array[i]) is { } mob && !mob.destroyed) { mob.destroy(); n++; }
+                    return JsonSerializer.Serialize(new { removed = n });
+                }
+                case "mobs":
+                {
+                    // {"cmd":"mobs","r":20}: the live mobs within r cells (each axis) of the hero:
+                    // position, facing, speed, life, and the attack being charged ("atk": skill id,
+                    // chargeF / chargeMaxF of the game's skill timer), for FightMobs. No frames run.
+                    var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("mobs: no hero");
+                    var lvl = hero._level;
+                    double r = body.TryGetProperty("r", out var rv) ? rv.GetDouble() : 20;
+                    double hx = hero.cx + hero.xr, hy = hero.cy + hero.yr;
+                    var list = new List<object>();
+                    for (int i = 0; i < lvl.entities.length; i++)
+                    {
+                        if (As<dc.en.Mob>(lvl.entities.array[i]) is not { } mob || mob.destroyed) continue;
+                        bool alive;
+                        try { alive = mob.isAlive(); } catch { alive = true; }
+                        if (!alive) continue;
+                        double x = mob.cx + mob.xr, y = mob.cy + mob.yr;
+                        if (Math.Abs(x - hx) > r || Math.Abs(y - hy) > r) continue;
+                        object atk = null;
+                        try
+                        {
+                            if (mob.getChargingOldSkill() is { } os)
+                                atk = new { id = os.id?.ToString(), f = os.chargeF, max = os.chargeMaxF };
+                            else if (mob.getChargingNewSkill() is { } ns)
+                                atk = new { id = ns.id?.ToString(), f = ns.chargeF, max = ns.chargeMaxF };
+                        }
+                        catch { }
+                        list.Add(new
+                        {
+                            i, cls = mob.GetType().Name, x, y, dir = mob.dir, dx = mob.dx, dy = mob.dy,
+                            life = mob.life, maxLife = mob.maxLife, elite = mob.elite, atk,
+                        });
+                    }
+                    return JsonSerializer.Serialize(new { hx, hy, mobs = list });
+                }
                 case "fullstate":
                     fullState = body.GetProperty("on").GetBoolean();
                     return JsonSerializer.Serialize(new { fullstate = fullState });
@@ -999,8 +1070,29 @@ namespace RLBridge
             {
                 level = m.id?.ToString(), wid = w, hei = h, seed = m.seed, gameSeed = game.data?.gameSeed,
                 ncoll = m.collisions?.length, coll = B64Ints(m.collisions, w * h),
-                room = B64Ints(m.cellToRoom, w * h), rooms, platforms = plats, next,
+                room = B64Ints(m.cellToRoom, w * h), rooms, platforms = plats, next, colTypes = ColTypeBits(),
             });
+        }
+
+        // The collision value the game writes for each cell type (LevelMap.setCell): the meaning of
+        // the bits in "coll".
+        static Dictionary<string, int> ColTypeBits()
+        {
+            var r = new Dictionary<string, int>();
+            void Add(string n, dc.level.ColType t)
+            {
+                try { r[n] = dc.level._LevelMap._CollisionData_Impl_.s_fromColType(t); }
+                catch (Exception) { r[n] = -1; }
+            }
+            Add("Empty", new dc.level.ColType.Empty());
+            Add("Plain", new dc.level.ColType.Plain());
+            Add("OneWay", new dc.level.ColType.OneWay());
+            Add("Ladder", new dc.level.ColType.Ladder());
+            Add("RollZone", new dc.level.ColType.RollZone());
+            Add("Invisible", new dc.level.ColType.Invisible());
+            Add("SlopeRight", new dc.level.ColType.SlopeRight());
+            Add("SlopeLeft", new dc.level.ColType.SlopeLeft());
+            return r;
         }
 
         // Every level of the game data ("level" sheet).
@@ -1080,6 +1172,7 @@ namespace RLBridge
             {
                 life = h.life, maxLife = h.maxLife, cx = h.cx, cy = h.cy, xr = h.xr, yr = h.yr, dir = h.dir,
                 locked = HeroLocked(h), dx = h.dx, dy = h.dy, ground, climb = h.climbPhase, cells = h.cells,
+                radius = h.radius, hei = h.hei, grid = dc.Const.Class.GRID,   // size in pixels, pixels per cell
             };
         }
 
