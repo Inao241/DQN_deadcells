@@ -50,6 +50,7 @@ def main():
             goto(b, args.level, seed)
             if not args.mobs:
                 b.call(cmd="clearmobs")
+            b.call(cmd="perkdoor")            # passage levels: stand-in for picking a mutation
             t = time.perf_counter()
             try:
                 r = navigate(b, {"exit": args.exit}, max_frames=args.max_frames, verbose=args.verbose)

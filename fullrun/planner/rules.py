@@ -6,7 +6,8 @@ Loop: navigate to the exit, interrupted as soon as a mob is within ENGAGE cells 
 height; then fight_mobs until those are dead (or out of reach); then navigate again. Same options
 the LLM policy gets through env.py, so this is also its baseline.
 """
-from modules.fight_mobs import ATTACKS, SAME_LEVEL, fight_mobs
+from modules.fight_mobs import ATTACKS, GRENADE_R, SAME_LEVEL, fight_mobs
+from modules.interact import drink
 from modules.navigate import navigate
 
 ENGAGE = 6                   # cells: a mob this close interrupts navigation
@@ -38,11 +39,24 @@ def mob_near(b, deaths0, ignore=(), r=ENGAGE, hits=None):
                 return f"{m['cls']} {a['id']} at ({m['x']:.0f}, {m['y']:.0f})"
             if dx <= r and dy <= SAME_LEVEL and m.get("uid", m["i"]) not in ignore:
                 return f"{m['cls']} at ({m['x']:.0f}, {m['y']:.0f})"
-        return None                  # (grenades: walking on is the dodge; stopping for them looped)
+        for g in rr.get("shots", []):
+            # only a grenade about to land on us: stopping for every grenade around made navigation
+            # and fighting take turns dozens of times (M2); this close FightMobs rolls away from it
+            if g["cls"].endswith("Grenade") and abs(g["x"] - h.x) <= GRENADE_R and abs(g["y"] - h.y) <= 3:
+                return f"grenade at {g['x'] - h.x:+.1f}"
+        return None
     return stop
 
 
-def run_level(b, exit, max_frames=36000, max_options=60, verbose=False):
+DRINK_BELOW = 0.4            # drink from the flask after a fight below this fraction of max life
+
+
+def run_level(b, exit=None, max_frames=36000, max_options=60, verbose=False, flask=None, target=None,
+              fight=fight_mobs):
+    """Walk to the level's exit (or to target: a navigate target, e.g. {"uid": u} of an item),
+    fighting the mobs in the way with `fight` (the rule FightMobs, or a learned one with the same
+    signature and result: modules/fight_mobs_btr.py)."""
+    target = target or {"exit": exit}
     frames, options, trace = 0, 0, []
     s0 = b.call(cmd="state")
     life0, deaths0 = s0["hero"]["life"], s0["deaths"]
@@ -54,7 +68,7 @@ def run_level(b, exit, max_frames=36000, max_options=60, verbose=False):
     while options < max_options and frames < max_frames:
         options += 1
         nav_hits = []
-        r = navigate(b, {"exit": exit}, max_frames=min(7200, max_frames - frames),
+        r = navigate(b, target, max_frames=min(7200, max_frames - frames),
                      stop=mob_near(b, deaths0, ignore, hits=nav_hits), verbose=verbose == 2)
         frames += r["frames"]
         life_now = b.call(cmd="state")["hero"]["life"]
@@ -72,13 +86,20 @@ def run_level(b, exit, max_frames=36000, max_options=60, verbose=False):
             continue
         nav_fails = 0
         options += 1
-        f = fight_mobs(b, radius=FIGHT_RADIUS, max_frames=min(1800, max_frames - frames), verbose=verbose)
+        f = fight(b, radius=FIGHT_RADIUS, max_frames=min(1800, max_frames - frames), verbose=verbose)
         frames += f["frames"]
         trace.append(("fight", f["status"], f["frames"], f.get("reason", ""), f["log"]))
         if verbose:
             print(f"  fight: {f['status']} {f['frames']} f, kills {f['kills']}, hp lost {f['hp_lost']:.0%} {f.get('reason', '')}")
         if f["status"] == "dead" or _dead(b):
             return _result("dead", frames, options, life0, b, trace)
+        h = b.call(cmd="state")["hero"]
+        if flask is not None and flask.charges > 0 and h["life"] < DRINK_BELOW * h["maxLife"]:
+            d = drink(b, flask)
+            frames += d["frames"]
+            trace.append(("drink", d["status"], d["frames"], d["healed"], flask.charges))
+            if verbose:
+                print(f"  drink: +{d['healed']}, {flask.charges} charge(s) left")
         if f["status"] in ("unreachable", "timeout"):
             # walk on past them: every mob around, not only the fight's leftovers (one behind a wall
             # kept stopping navigation and the fight kept finding it out of reach: 30 rounds)

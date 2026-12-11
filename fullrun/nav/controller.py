@@ -28,7 +28,8 @@ class Hero:
         self.locked = h.get("locked", False)    # e.g. the landing stun after a long fall
 
 
-STOP_EVERY = 6                        # frames between two stop() checks
+STOP_EVERY = 6
+WAIT_DOOR_FRAMES = 30                        # frames between two stop() checks
 
 
 class Interrupted(Exception):
@@ -38,7 +39,7 @@ class Interrupted(Exception):
 
 
 class Controller:
-    def __init__(self, b, doors=(), log=None, stop=None):
+    def __init__(self, b, doors=(), log=None, stop=None, waits=()):
         """doors: [(entity index, cx, cy)] of the openable doors of the level.
         stop(hero) -> reason or None: checked every STOP_EVERY frames; a reason raises Interrupted."""
         self.b = b
@@ -46,12 +47,18 @@ class Controller:
         self._next_check = 0
         b.call(cmd="fullstate", on=True)          # dx, dy, ground: without them he always "stands"
         self.doors = list(doors)
+        self.waits = list(waits)        # proximity doors [(i, cx, cy)]: wait for them to open
         self.frames = 0
         self.log = log if log is not None else []
 
     def open_door(self, h, d):
         """Open the door next to the hero in direction d (the interact key would take whatever
         interactive is nearest: next to a door that was an item altar). True if one was opened."""
+        for (i, cx, cy) in self.waits:
+            if 0 <= (cx - h.cx) * d <= 2 and h.cy - 1 <= cy <= h.cy + 4:
+                self.log.append(dict(f=self.frames, ev="wait_door", i=i))
+                self.step(frames=WAIT_DOOR_FRAMES)       # a proximity door: it opens by itself
+                return True
         for (i, cx, cy) in self.doors:
             if 0 <= (cx - h.cx) * d <= 2 and h.cy - 1 <= cy <= h.cy + 4:
                 r = self.b.call(cmd="interact", i=i)
@@ -110,7 +117,7 @@ class Controller:
             n += 2
             still = still + 2 if abs(h.x - x0) < 1e-3 and h.ground and not h.locked else 0
             if still >= 10:
-                if opened >= 2 or not self.open_door(h, d):
+                if opened >= 4 or not self.open_door(h, d):
                     return h, "blocked"
                 self.step(frames=14)                # the door swings open
                 n += 14
@@ -181,6 +188,53 @@ class Controller:
             n += 2
         return self.settle(120), "ok"
 
+    def vine(self, i, cx, ty):
+        """Grow the VineLadder entity i (interact; once grown it says no, which is fine) and climb
+        it to row ty like a ladder."""
+        h, st = self.walk_to(cx + 0.5, stop=True)
+        r = self.b.call(cmd="interact", i=i)
+        self.log.append(dict(f=self.frames, ev="vine", i=i, done=r["done"]))
+        if r["done"]:
+            self.step(frames=20)                       # it grows
+        return self.ladder(-1 if ty < h.cy else 1, cx, ty)
+
+    def _elevator(self, i):
+        return next(e for e in self.b.call(cmd="entities")["entities"] if e["i"] == i)
+
+    def elevator(self, i, ty, land_x, max_wait=900):
+        """Ride elevator entity i to row ty and step off at column land_x. Standing beside the
+        shaft, he is on the pressure plate that calls it; wait until it is here and stopped, walk
+        onto the platform, activate it (interact), wait for the stop, walk off."""
+        e = self._elevator(i)
+        el = e["elev"]
+        h = self.hero()
+        n = 0
+        while e["cy"] != h.cy or el["moving"]:
+            if n >= max_wait:
+                return h, "timeout"
+            h = self.step(frames=10)
+            n += 10
+            e = self._elevator(i)
+            el = e["elev"]
+        h, st = self.walk_to((el["xLeft"] + el["xRight"] + 1) / 2, stop=True)
+        r = self.b.call(cmd="interact", i=i)
+        self.log.append(dict(f=self.frames, ev="elevator", i=i, done=r["done"]))
+        if not r["done"]:
+            return h, "blocked"
+        n = 0
+        while True:
+            h = self.step(frames=10)
+            n += 10
+            e = self._elevator(i)
+            if n >= 60 and not e["elev"]["moving"]:
+                break
+            if n >= max_wait:
+                return h, "timeout"
+        if h.cy != ty:
+            return h, "missed"
+        h, st = self.walk_to(land_x + 0.5, stop=True)
+        return h, st
+
     def run_segment(self, path):
         """Execute the first segment of a planned path [(node, action), ...]. Returns
         (hero, status, number of path steps the segment covered)."""
@@ -199,6 +253,12 @@ class Controller:
             return h, st, 1
         if act[0] == "roll":
             h, st = self.roll(act[1], act[2])
+            return h, st, 1
+        if act[0] == "vine":
+            h, st = self.vine(act[1], act[2], act[3])
+            return h, st, 1
+        if act[0] == "elevator":
+            h, st = self.elevator(act[1], act[2], act[3])
             return h, st, 1
         h, st = self.maneuver(act)
         return h, st, 1

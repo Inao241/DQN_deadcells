@@ -13,7 +13,8 @@ import numpy as np
 LEFT, UP, RIGHT, DOWN = 37, 38, 39, 40
 JUMP = 32               # Space
 ROLL = 16               # Shift
-ATTACK, SECONDARY = 49, 50   # "1", "2"
+ATTACK, SECONDARY = 49, 50   # "1", "2": the weapons in slots 0 / 1
+SKILL1, SKILL2 = 51, 52      # "3", "4" (also E / Q): the skills in slots 0 / 1 (bindings command)
 INTERACT = 82           # "R": opens doors (measured 2026-12-08), picks up, uses exits
 
 

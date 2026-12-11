@@ -9,9 +9,16 @@ Nodes: cells (cx, cy) the hero can stand in (sim.Terrain.standable). Edges, cost
 - ladders: the foot and the top of each ladder joined both ways
 - rolls: a RollZone gap (a wall the hero can only roll through, measured: walking stops at it)
   joins the cells on either side
+- vines (VineLadder, needs the vine rune: activated with INTERACT it grows up to the ledge above
+  and is climbed like a ladder, but it is an entity, not ladder cells): its foot joined to the first
+  node above it (Promenade: 12 cells, measured 2026-12-10)
+- elevators (an entity, not in the collision grid): the floor next to the shaft at the bottom stop
+  and at the top stop joined both ways (T_Roof: 91 cells up in 250 frames, measured 2026-12-10)
 
-BasicDoors are passable (the controller opens them with INTERACT); other doors (monster, money,
-triggered, rune doors) stay walls. Nodes on spikes cost SPIKE_COST extra.
+BasicDoors are passable (the controller opens them with INTERACT), and so are proximity doors (a
+TriggeredDoor no pressure plate goes with: in the passage levels they open as the hero comes near;
+the controller waits at them). Other doors (monster, money, plate, rune doors) stay walls. Nodes on
+spikes cost SPIKE_COST extra.
 """
 import heapq
 import math
@@ -22,8 +29,13 @@ from nav.sim import MANEUVERS, Terrain, run_maneuver
 
 FRAMES_PER_CELL = 6          # walking: 0.33 cells per 2 frames
 STRIDE = 3
-SPIKE_COST = 600
+SPIKE_COST = 3000           # frames: 600 still sent paths over spikes (Promenade, 2026-12-10)
+SPIKE_NEAR_COST = 300
+TRAPS = ("RotatingBall",)   # spiked balls swinging round a pivot (Promenade: 9-51 a hit)
+TRAP_R = 5                   # cells round the pivot: 3 let paths pass 2-4 cells from one (51 a hit, seed 1)
+TRAP_COST = 1000
 ROLL_FRAMES_PER_CELL = 5     # measured 4.3
+ELEVATOR_FRAMES_PER_CELL = 3 # measured 2.75, plus waiting for it to come
 OPENABLE_DOORS = ("BasicDoor",)
 
 
@@ -42,6 +54,19 @@ def door_cells(m, entities):
 
 LADDER_UP_FRAMES = 12        # per cell (measured: 8 cells in 90 frames, top exit included)
 LADDER_DOWN_FRAMES = 7
+
+
+def proximity_doors(entities):
+    """TriggeredDoors without a PressurePlate next to them in the entity list (a plate and its door
+    are created together, see navigate.plate_pairs): they open when the hero comes near (passage
+    levels, measured 2026-12-10). [(entity index, cx, cy)]"""
+    plates = {e["i"] for e in entities if e["cls"] == "PressurePlate"}
+    return [(e["i"], e["cx"], e["cy"]) for e in entities
+            if e["cls"] == "TriggeredDoor" and e["i"] - 1 not in plates and e["i"] + 1 not in plates]
+
+
+def _column(m, layers, cx, cy):
+    return {(cx, y) for y in range(cy, cy - 6, -1) if 0 <= y < m["hei"] and layers["door"][y, cx]}
 
 
 def triggered_door_cells(m, entities):
@@ -63,9 +88,11 @@ class NavGraph:
         door before its pressure plate is pressed)."""
         t0 = time.perf_counter()
         self.layers = classify(m["coll"])
-        self.doors = door_cells(m, entities) | set(assume_open)
+        prox = set().union(*(_column(m, self.layers, cx, cy) for _, cx, cy in proximity_doors(entities)))
+        self.doors = door_cells(m, entities) | prox | set(assume_open)
         self.t = Terrain(self.layers, self.doors)
         self.spikes = {(e["cx"], e["cy"]) for e in entities if e["cls"] == "Spikes"}
+        self.traps = [(e["cx"], e["cy"]) for e in entities if e["cls"] in TRAPS]
         t = self.t
         self.nodes = {(cx, cy) for cy in range(2, t.hei - 1) for cx in range(t.wid) if t.standable(cx, cy)}
         self.edges = {n: [] for n in self.nodes}      # n -> [(dst, cost, action)]
@@ -94,6 +121,8 @@ class NavGraph:
                     self._add((cx, cy), dst, 2 * r["ticks"] + 4, mv)
         self._ladder_edges()
         self._roll_edges()
+        self._elevator_edges(entities)
+        self._vine_edges(entities)
         self.n_sim = n_sim
         self.build_s = time.perf_counter() - t0
         if verbose:
@@ -122,6 +151,40 @@ class NavGraph:
                     h = bottom[1] - top[1]
                     self._add(bottom, top, h * LADDER_UP_FRAMES + 10, ("ladder", -1, cx))
                     self._add(top, bottom, h * LADDER_DOWN_FRAMES + 10, ("ladder", 1, cx))
+
+    def _landing(self, el, cy):
+        """The node next to an elevator platform at row cy (beside the shaft, nearest first; at the
+        bottom the platform's own cells may be floor)."""
+        a, z = el["xLeft"], el["xRight"]
+        for x in (a - 1, z + 1, a - 2, z + 2, a - 3, z + 3, a, z):
+            if (x, cy) in self.nodes:
+                return (x, cy)
+        return None
+
+    def _elevator_edges(self, entities):
+        for e in entities:
+            el = e.get("elev")
+            if not el:
+                continue
+            bottom, top = self._landing(el, el["yBottom"]), self._landing(el, el["yTop"])
+            if bottom is None or top is None:
+                continue
+            cost = (el["yBottom"] - el["yTop"]) * ELEVATOR_FRAMES_PER_CELL + 120
+            self._add(bottom, top, cost, ("elevator", e["i"], top[1], top[0]))
+            self._add(top, bottom, cost, ("elevator", e["i"], bottom[1], bottom[0]))
+
+    def _vine_edges(self, entities, max_height=30):
+        for e in entities:
+            if e["cls"] != "VineLadder":
+                continue
+            cx, cy = e["cx"], e["cy"]
+            foot = next((n for n in ((cx, cy), (cx - 1, cy), (cx + 1, cy)) if n in self.nodes), None)
+            top = next(((cx, y) for y in range(cy - 2, max(cy - max_height, 1), -1) if (cx, y) in self.nodes), None)
+            if foot is None or top is None:
+                continue
+            h = foot[1] - top[1]
+            self._add(foot, top, h * LADDER_UP_FRAMES + 40, ("vine", e["i"], cx, top[1]))
+            self._add(top, foot, h * LADDER_DOWN_FRAMES + 40, ("vine", e["i"], cx, foot[1]))
 
     def _roll_edges(self):
         """Each horizontal run of RollZone cells with floor under it joins the nodes left and right
@@ -155,10 +218,21 @@ class NavGraph:
             return True
         return cx % STRIDE == 0
 
+    def _hazard(self, b):
+        """Extra cost of ending a segment on node b: spikes (30 damage a touch at 1 boss cell),
+        next to spikes (landings are off by a cell or so), near a rotating spiked ball."""
+        x, y = b
+        if b in self.spikes or (x, y + 1) in self.spikes:
+            return SPIKE_COST
+        c = 0
+        if any((x + dx, yy) in self.spikes for dx in (-1, 1) for yy in (y, y + 1)):
+            c += SPIKE_NEAR_COST
+        if any(abs(x - tx) <= TRAP_R and abs(y - ty) <= TRAP_R for tx, ty in self.traps):
+            c += TRAP_COST
+        return c
+
     def _add(self, a, b, cost, action):
-        if b in self.spikes or (b[0], b[1] + 1) in self.spikes:
-            cost += SPIKE_COST
-        self.edges[a].append((b, cost, action))
+        self.edges[a].append((b, cost + self._hazard(b), action))
 
     def nearest_node(self, cx, cy, max_d=4):
         """The node the hero is on, or the closest one below / around him."""
@@ -211,6 +285,22 @@ class NavGraph:
                     came[b] = (n, act)
                     heapq.heappush(openh, (nc + h(b), nc, b))
         return None
+
+    def costs_from(self, start):
+        """{node: cheapest cost in frames from start} for every node reachable from start
+        (Dijkstra; prices every item of a level with one search)."""
+        dist = {start: 0}
+        openh = [(0, start)]
+        while openh:
+            d, n = heapq.heappop(openh)
+            if d > dist[n]:
+                continue
+            for (b, c, _) in self.edges.get(n, ()):
+                nd = d + c
+                if nd < dist.get(b, 1e18):
+                    dist[b] = nd
+                    heapq.heappush(openh, (nd, b))
+        return dist
 
     def reachable(self, start):
         seen = {start}

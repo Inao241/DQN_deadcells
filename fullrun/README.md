@@ -96,6 +96,18 @@ M2 又加了：
 - `mobs`：附近的怪（位置、朝向、血量、`uid`、正在蓄力的招式）和投射物（手雷、子弹）。
 - `clearmobs` 的 `keep` 参数：只留下指定 `uid` 的怪，用来单独测一只怪。
 
+M3 又加了（详细说明在 mod 文件头）：
+
+- `interact` 的 `force`：跳过 `canBeActivated` 直接 `onActivate`。训练模式里出口的 `canBeActivated` 是假的，但 `onActivate` 会真的切换关卡，血量和装备都带过去。还可以用 `uid` 指定实体（实体被删掉后下标会变，`uid` 不变）。
+- `entities` 加 `uid`，升降机加 `elev`（井道范围、是否在动）。
+- `perkdoor`：打开变异房的门（不选变异时用）。
+- `heal`：加血。训练模式没有血瓶，血瓶在 Python 里模拟（见下面 Interact）。
+- `goto` 的 `heal: false`：换关不回血。
+- `items`：关卡里的物品（掉落、祭坛、卷轴台），每件带分类、名字、等级、DPS、加成属性、说明、数据里的 `group` 和 `tags`。
+- `inventory` 加 `gear`（装备详情）、`weapons`（武器槽 0 / 1）、`skills`（技能槽 0 / 1）。
+- `takeitem`、`takescroll`、`perks`、`takeperk`：拾取武器 / 技能 / 护符、读卷轴、列出和选择变异。游戏自己的交互界面（卷轴的选择动画、满槽换武器）用按键驱动不可靠，所以改成 mod 指令，效果和游戏的界面相同（换装后调用 `onEquipedItemsChange`，否则英雄还在挥旧武器）。
+- `loadout` 的 `maxlife: true`：按游戏的公式重算最大血量。
+
 ### L1：执行模块
 
 所有模块的共同约定：
@@ -133,7 +145,15 @@ M2 又加了：
    - 没到预期的节点就记一次失败；同一条边失败 2 次就从图里删掉。删掉之后如果没路了，再把删掉的边加回来（最多 2 次）：可能只是那次落点不巧。
    - 出口被压力板门挡住时，在"打开了哪些门"上做广度优先搜索（最多 3 扇），找到要先踩的压力板。导航过去，等门开，再重建导航图。
      - 压力板和它的门在实体列表里编号相邻（看过的 6 对都是），按这个配对。
-5. **还没做**：传送门、会塌的平台、陷阱、带着怪导航（遇到怪就交给 FightMobs）。
+5. **M3 加的**：
+   - 靠近就开的门（`TriggeredDoor` 旁边没有压力板）：走到门前等 30 帧；
+   - 一扇门两块压力板（下标 i − 1 和 i + 1）：哪块到得了踩哪块；
+   - 升降机（`SimpleElevator`）：边连接井道上下两端；等平台到这一层，站上去按交互，等它停下；
+   - 藤蔓（`VineLadder`）：按交互长出来，然后当梯子爬；
+   - 危险：尖刺格加 3000 帧，尖刺旁边加 300；旋转刺球（`RotatingBall`）轴心 5 格内加 1000；
+   - 手雷落在身边时中断导航，交给 FightMobs 躲；
+   - 跳失败、边被删光时最多把删掉的边加回来 4 次（原来 2 次）。
+6. **还没做**：传送门、会塌的平台。
 
 **M1 结果（2026-12-09，1 细胞，PrisonStart → T_Courtyard，`tests/nav_eval.py --seeds 1-20`）**
 
@@ -159,6 +179,8 @@ M2 又加了：
   2. **盾兵**（Shield）正面挡住一切攻击：面朝我们时先滚到它背后。
   3. **等**：怪在蓄力、我们在它的攻击范围外，就先不靠近；僵尸的跳扑一律原地等，然后从它身下滚过去。
   4. **打**：走到最近的同高度怪旁边，每 12 帧点一下武器键。按住不放只会砍一刀。
+  5. **技能**（M3）：面朝 4 格内的怪时放技能（技能槽 0 / 1，键 3 / 4）；同一个技能 90 帧最多按一次（冷却中按了没反应）。
+  - 没实测过的招式（Promenade、Ramparts 的怪）按 3 格范围躲。
 - **实测**（PrisonStart，1 细胞，起始剑 + 起始盾，`clearmobs keep` 只留一只怪）：
 
   | 怪 | 招式 | 蓄力 | 伤害 | 怎么躲 |
@@ -210,14 +232,99 @@ M2 又加了：
   - 用血瓶（还没接）；
   - 导航时绕开正在蓄力的怪。
 
-**FightBoss（打 Boss）**
+**FightMobs 学习版（2026-12-10，没有超过规则版，暂停）**
 
-- 黑桥（关卡 id `Bridge`）：直接调用现有 DQN，用 mod 后端训练的模型（`../runs_mod/`）；屏幕截图后端的模型（`../runs_paper/`）不混用。注意它是在**训练模式 + 固定配装**下训练的，正常一局里装备不同，成功率要重新测 ⏳。
+想用学到的策略替换规则版。试了三条路，都在"打小怪环境"里训练、在同一批遭遇上比较：
+
+- 环境 [modules/mob_env.py](modules/mob_env.py)：在 PrisonStart / Promenade / Ramparts 里随机挑一只怪，把英雄放到它所在地面 4–9 格外，配装随机（起始剑 + 盾或其他近战武器，0–2 个技能，卷轴数按关卡：PrisonStart 0–1、Promenade 1–3、Ramparts 2–5）。
+  - 奖励 = 造成的伤害（按怪的血量比例）− 2 × 掉血比例 − 每步 0.002；死 −2，清场 +1。
+  - 清场 = 接触过的怪全死了，不是"附近没怪"（怪走开不算）。
+  - **最大血量只由生存卷轴和护符决定**，和关卡无关：起始装备下生存 1 / 2 / 3 级是 100 / 170 / 239。`loadout` 的 `maxlife: true` 让游戏自己算。
+- **像素 BTR**（[train_mobs.py](train_mobs.py)、[modules/fight_mobs_btr.py](modules/fight_mobs_btr.py)）：从 Boss 的 BTR 权重初始化，动作 15 → 21（加两个技能键），每步 12 帧。7.7 万步后 20 局评测仍死 11–13 局，没有起色，停了（`runs/mobs_btr/seed0/resume.pt` 可以续）。
+- **结构化状态 + PPO**（[modules/state_obs.py](modules/state_obs.py)、[modules/state_env.py](modules/state_env.py)、[modules/state_policy.py](modules/state_policy.py)、[train_mobs_ppo.py](train_mobs_ppo.py)）：
+  - 观测：英雄 16 维、最近 8 只怪（位置、朝向、血量、是否在蓄力和剩余帧数、种类）、6 个投射物、4 × 11 × 21 的地形块；每步 6 帧，不截图，单实例约 190 步/秒。
+  - 多开 4 个游戏并行采样（[../dcmod/launch_instance.ps1](../dcmod/launch_instance.ps1)）。
+  - 从零训练 15 万步：评测死亡率约 60%，学成了"少出手"（击杀从 27 降到 2）。
+- **模仿规则版 + DAgger + PPO 微调**（[modules/rule_state.py](modules/rule_state.py)、[collect_rule_demos.py](collect_rule_demos.py)、[train_mobs_bc.py](train_mobs_bc.py)）：
+  1. 把规则版改写成状态环境里的 6 帧策略，录 20 万步示范；
+  2. 直接行为克隆死 60–80%。原因有三：几乎不翻滚（翻滚只占示范的 2.5%，改用按类别加权的交叉熵）；学会了"重复上一步"（光靠这个就能猜对 65%，去掉"上一步动作"这一输入）；一步走偏就进了示范里没有的状态（用 DAgger：策略自己玩，规则版给每一步标注，三轮共 15 万步）；
+  3. 结果：自己玩 554 局死 16.4%、平均掉血 25%，规则版 17.2%、25%，持平；
+  4. 从它开始 PPO 微调（先只训价值头 20 轮，KL 0.5 拉住，学习率 5e-5）：61 万步、5800 多局，训练中死亡率一直在 16.5–20%，40 局评测死 2–7 局，没有提升。
+- 三种模块怪够不着时的退出规则统一了：怪在 10 格内但没有一只在同一高度（|dy| ≤ 2.5）超过 20 帧，就返回 `unreachable`，交还规划层。之前学习版没有这条，比较不公平。
+- 固定 40 局遭遇（`tests/mob_eval.py`，种子 777）：
+
+  | 模块 | 成功 | 死 | 超时 | 够不着 | 平均掉血 | 击杀 |
+  |---|---|---|---|---|---|---|
+  | 规则版 | 11 | 3 | 4 | 22 | 19% | 67 |
+  | 模仿 + DAgger（`runs/mobs_bc/dagger3`） | 4 | 5 | 4 | 27 | 18% | 60 |
+
+  同一个种子，前面的局打得不同，后面的遭遇就不同，40 局的死亡数本身会差 3–5 局。
+- 结论：FightMobs 先用规则版（模仿版水平相同，可作备选）。PPO 没提升，大概是因为死亡太稀疏、太嘈杂，而且奖励把造成伤害和掉血看得一样重，不鼓励保命。要继续的话，先把奖励改成以保命为主再训几百万步。
+- 续训：`python fullrun/train_mobs_ppo.py --ports 5556,5557,5558,5559 --init fullrun/runs/mobs_bc/dagger3/final.pt --kl-init 0.5 --vf-warmup 20 --no-prev --lr 5e-5 --ent 0 --run-dir fullrun/runs/mobs_ppo/bc_seed0`（有 `resume.pt` 就从第 300 轮接着跑）。
+- 多开：`dcmod/launch_instance.ps1 -Index k` 把游戏目录复制成 `DeadCellsMod_{k+1}`，端口 5555 + k；要设 `DOTNET_ROOT`（脚本里设了），否则启动器报 0x80008081。实例跑约 3 小时后会无声崩溃一次，训练靠 `resume.pt` 续上。
+
+**FightBoss（打 Boss）**：[modules/fight_boss.py](modules/fight_boss.py)，M3
+
+- 黑桥（关卡 id `Bridge`）：默认用 BTR `../runs_baselines_mod/btr/seed1/final.pt`（[modules/btr_policy.py](modules/btr_policy.py)，训练配装下最终评测 100%）；`algo="ablation"` 换回 DQN `../runs_mod/double_per/seed2/best.pt`（Double + PER，20/20）。做法和 `lib/mod_env.ModSession` 一样：每步 12 帧，4 × 128 × 128 的画面（`rawshot` 截图，先校准裁剪区域），先走进场地。
+- 从 T_Bridge 进去实测：训练配装 3/3 赢；起始剑 + 盾 0/3（Boss 满血时就死了）。要用正常一局的配装再微调。
+- 它是在**训练模式 + 固定配装**下训练的：NunchuckPan + WarriorShield + P_DmgKill，卷轴 15 / 7 / 7。这套配装远高于正常一局能拿到的。`loadout`：
+  - `"training"`：换上训练配装、回满血。只作参考，不算正常通关；
+  - `None`（`run_eval.py --boss-loadout run`）：用这一局自己的装备和血量。M3 的成绩按这个算。
+- 动作集里没有技能键：拿到的技能打 Boss 时用不上。
 - 其他 Boss：以后各训一个，接口相同。
 
-**Interact（交互）**
+**Interact（交互）**：[modules/interact.py](modules/interact.py)，M3
 
-- 拾取、开门、进入出口、商店购买、使用卷轴。按键用 `act` 发，用状态的变化（关卡 id、背包）确认成功。
+- `use_exit(b, dest)`：对出口 `interact force`，然后逐 10 帧推进，直到到了目标关卡、英雄能动、没有过场。约 440 帧。
+- **血瓶**：训练模式里血瓶不能用（按 F 没反应），所以在 Python 里模拟：2 格，每格回最大血量的 50%，喝的时候站 30 帧；在过道关（T_*）补满（游戏里过道有喷泉）。打完一架血量低于 40% 就喝；进过道前先把不会浪费的喝掉。
+- 拾取物品、读卷轴、选变异：见下面的"构筑"。
+
+**构筑（本地 LLM）**：[planner/loot.py](planner/loot.py)、[llm.py](llm.py)，M3
+
+- 拿什么卷轴、武器、技能、护符，选什么变异，由本机的语言模型决定，像真的一局那样边走边攒装备。不用 Boss 模型的训练配装。
+- 模型：Ollama 上的 `gemma4:e4b`（RTX 5080），`format: "json"`，开思考，`num_ctx` 16384（默认上下文装不下 58 个变异的列表，回答是空的）。一次约 5–15 秒。
+- **每个有怪的关卡开头**：
+  1. 列出关卡里够得着的物品（不含训练武器库的），用导航图算出走过去要多少帧；
+  2. 把英雄状态（血量、三项属性、武器槽、技能槽、变异）和物品（类型、名字、等级、DPS、加成属性、说明、帧数）发给模型；
+  3. 模型回答拿哪些、放哪个槽、卷轴加哪项属性；
+  4. 检查回答：编号要存在；近战武器只放武器槽 0（FightMobs 只用这一把），远程武器、盾放武器槽 1（不会被用到）；卷轴的属性必须是它提供的；
+  5. 按远近依次走过去（路上照常打怪），到了用 `takeitem` / `takescroll` 拿。
+- **过道关**：从变异商店的列表里让模型选一个（最多 3 个；去掉已弃用的），`takeperk`，再开门。
+- 物品类型来自游戏数据的 `group`：4 近战武器，5 远程武器，6 盾，0 炮台技能，1 手雷技能，3 其他技能，7 护符，10 卷轴；宝石（11）和卷轴碎片（8）不列。
+- 提示词里告诉模型各模块怎么用装备（只挥武器槽 0、两个技能见怪就放），以及走一关大约多少帧。
+- 每次调用的提示和回答都存在评测结果的 `llm_log` 里。
+
+**M3 进度（2026-12-10，1 细胞，训练模式里真实走出口串关，`tests/run_eval.py`）**：还没达到验收
+
+- 路线：PrisonStart → T_Courtyard → PrisonCourtyard（Promenade）→ T_Roof → PrisonRoof（Ramparts）→ T_Bridge → Bridge（Concierge）。
+- 不开新局：存档可能和 Steam 同步。用 `goto(PrisonStart)` 开始，之后每关都是真的走出口切换，血量、装备带过去。
+- **关卡生成不完全由种子决定**：PrisonCourtyard 同一进程里稳定，换一次进程就不同；PrisonRoof 连续两次加载同一种子也不同。所以各关的结果不能严格按种子复现。
+- 单关导航（`clearmobs`，不打怪）：T_Courtyard、T_Roof、T_Bridge 各 5/5；PrisonCourtyard 10/10（陷阱掉血 0–99%）；PrisonRoof 7/10（3 次"没有路"）。
+- Boss：从 T_Bridge 进去，训练配装赢了（种子 1，约 200 步，掉 14% 血）；用这一局的装备 0/3，开打就死。
+- **整条路线**：
+
+  | 设置 | 成功 | 死在哪 |
+  |---|---|---|
+  | 起始剑 + 盾，不捡东西，血瓶，Boss 用训练配装（种子 1–5） | 0/5 | PrisonStart 3，Promenade 2 |
+  | LLM 选构筑，Boss 用这一局的装备（种子 1–10，`out/run_eval_llm.json`） | 0/10 | Promenade 9（7 次死在去拿物品的路上），PrisonStart 超时 1 |
+
+- **瓶颈是 Promenade 的战斗**。10 局在 Promenade 里的伤害来源（打怪时）：
+
+  | 来源 | 伤害 | 次数 |
+  |---|---|---|
+  | 手雷（`EnemyGrenade`，投弹兵） | 787 | 8 |
+  | 僵尸挥爪 / 跳扑 | 387 | 6 |
+  | 自爆蝙蝠（`BatKamikaze`） | 349 | 5 |
+  | Runner 挥砍 | 188 | 2 |
+
+  - Promenade 的手雷一颗 50–160，两颗就死。日志里常见"连滚三次，手雷仍在 1.1 格外"：翻滚没把距离拉开（可能撞墙，或者手雷会跟着滚），要单独测。
+  - 自爆蝙蝠的 `core` 和僵尸、手雷同时出现时一下掉 100+。
+  - 导航途中还有约 310 点伤害时身边既没有怪也没有投射物，多半是陷阱。种子 1 那几下是旋转刺球（轴心 2–4 格外），已把它的危险半径从 3 格改成 5 格。
+- LLM 的选择大体合理：多半先加生存卷轴，近战武器放槽 0，技能放技能槽。但它会为了 2000–5000 帧外的一件东西绕路，在 Promenade 里绕路就是多打几架。
+- 下一步：
+  1. 在 Promenade 单独测投弹兵、自爆蝙蝠（`clearmobs keep`），改躲避规则；
+  2. 绕路的代价按"路上有几只怪"算，不只按帧数；
+  3. Boss：用正常一局能拿到的配装重新训练 DQN，动作里加技能键。
 
 ### L2：规划层（verl-agent 结构）
 
@@ -291,7 +398,7 @@ navigate(exit="T_Courtyard")      已实现
 navigate(entity=37)               已实现
 fight_mobs(radius=12)             ⏳ M2
 interact(entity=37)               ⏳
-fight_boss()                      ⏳ M3，Concierge = 现有 DQN
+fight_boss()                      M3，Concierge = 现有 DQN
 ```
 
 `env.py` 把选项转成模块调用：
@@ -337,6 +444,7 @@ navigate(b, {"exit": "T_Courtyard"}, max_frames=7200)   # 或 {"cell": [cx, cy],
 fullrun/
   README.md            本文件
   bridge.py            mod 客户端、开局 / 跳关 / 读地图
+  llm.py               本地 LLM（Ollama）客户端
   mapdump.py           调 map 指令，存成 .npz，画成 PNG
   env.py               L2 的 verl-agent 环境（一步 = 一个选项）
   nav/
@@ -349,15 +457,32 @@ fullrun/
   modules/
     navigate.py
     fight_mobs.py      FightMobs 规则版
-    fight_boss.py      ⏳ 包装现有 DQN
-    interact.py        ⏳
+    rule_state.py      规则版改写成状态环境的 6 帧策略（示范 / DAgger 标注）
+    mob_env.py         打小怪环境（像素观测，BTR）
+    state_obs.py       结构化观测（英雄、怪、投射物、地形块）
+    state_env.py       打小怪环境（结构化观测，PPO / 模仿）
+    state_policy.py    结构化观测的策略网络
+    btr_policy.py      加载 BTR 权重；fight_module() 按 run 目录选学习版模块
+    fight_mobs_btr.py  FightMobs 像素 BTR 版
+    fight_mobs_state.py FightMobs 结构化状态版（PPO / 模仿）
+    fight_boss.py      包装 Boss 的 BTR / DQN
+    interact.py        走出口、血瓶
   planner/
     rules.py           规则版规划层（基线）：导航 + 打怪
+    route.py           多关串联（M3）
+    loot.py            构筑：LLM 选物品、卷轴、变异
   tests/
     determinism.py     第 4 节的确定性测试
     nav_eval.py        M1 验收：多个种子上导航到出口
     level_eval.py      M2 验收：带着怪打通第一关
     duel.py            单挑一只怪，按怪的种类调规则
+    run_eval.py        M3 验收：整条路线 + Boss
+    mob_eval.py        各 FightMobs 模块在同一批遭遇上比较
+  train_mobs.py        打小怪 BTR
+  train_mobs_ppo.py    打小怪 PPO（多开并行，可从模仿权重开始）
+  collect_rule_demos.py 录规则版示范 / DAgger 标注
+  train_mobs_bc.py     模仿（行为克隆）
+  runs/                训练结果和示范（不进 git）
 ```
 
 按键沿用现有设置（方向键移动、空格跳、Shift 翻滚、1 武器、2 盾，见 [../README.md](../README.md) 和 `../lib/Actions.py`）。

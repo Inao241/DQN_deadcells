@@ -42,8 +42,18 @@
 //                             profile's own value comes back when the client disconnects
 //   {"cmd":"clearmobs","keep":[uid]} -> every mob of the level removed but those (navigation tests,
 //                             measuring one mob alone)
-//   {"cmd":"interact","i":idx}     -> the interact key aimed at entity idx (doors, items, exits):
-//                             only within 3 cells and if the game allows it; returns done
+//   {"cmd":"interact","i":idx}     -> the interact key aimed at entity idx (or "uid": stable) (doors, items, exits):
+//                             only within 3 cells and if the game allows it ("force": true:
+//                             even if not, e.g. exits in training mode); returns done
+//   {"cmd":"items"}                -> item drops / altars of the level: kind, category, name, level,
+//                             dps / shield, price, scaling stats, description ("inventory" gives
+//                             the equipped ones the same way in "gear")
+//   {"cmd":"heal","v":30}          -> hero healed by v (training mode has no flask: the planner models it)
+//   {"cmd":"takescroll","uid":u,"stat":"tactics"} -> the scroll on that pedestal, stat chosen directly
+//   {"cmd":"takeitem","uid":u,"slot":0} -> that weapon / skill / amulet into slot 0 or 1 (no prompt)
+//   {"cmd":"perks"} / {"cmd":"takeperk","id":"P_xxx"} -> the mutation shop's offer; take one
+//   {"cmd":"perkdoor"}             -> opens the mutation room doors (PerkMaster.setDoor; a run opens
+//                             them once a mutation is picked)
 //   {"cmd":"mobs","r":20}          -> live mobs within r cells of the hero: uid (stable; "i" is not),
 //                             x, y, dir, dx, dy, life,
 //                             and "atk" = the attack being charged {id, f, max} or null ("f"
@@ -51,7 +61,8 @@
 //   {"cmd":"fullstate","on":true}  -> hero in every state reply gets dx, dy, ground, climb, cells,
 //                             radius / hei (pixels) and grid (pixels per cell).
 //                             Off again when the client disconnects.
-//   "entities" also gives index, HP, alive, mob / elite, and an exit's destination and lock.
+//   "entities" also gives index, HP, alive, mob / elite, an exit's destination and lock, and an
+//   elevator's shaft ("elev": xLeft, xRight, yTop, yBottom in cells, moving, ready, dir).
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -549,17 +560,175 @@ namespace RLBridge
                     // altar instead). Only within 3 cells of the hero, and only if the game allows it.
                     var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("interact: no hero");
                     var lvl = hero._level;
-                    int idx = body.GetProperty("i").GetInt32();
+                    // "uid" (stable) or "i" (the entity's index now: indices shift when one is removed)
+                    int idx = -1;
+                    if (body.TryGetProperty("uid", out var uv))
+                    {
+                        int uid = uv.GetInt32();
+                        for (int k = 0; k < lvl.entities.length && idx < 0; k++)
+                            if (As<Entity>(lvl.entities.array[k]) is { } ek && ek.__uid == uid) idx = k;
+                    }
+                    else idx = body.GetProperty("i").GetInt32();
                     if (idx < 0 || idx >= lvl.entities.length || As<Entity>(lvl.entities.array[idx]) is not { } e)
                         throw new InvalidOperationException("interact: no entity " + idx);
                     double dist = Math.Abs(e.cx + e.xr - hero.cx - hero.xr) + Math.Abs(e.cy + e.yr - hero.cy - hero.yr);
                     bool can = false, done = false;
+                    // "force": true activates even if canBeActivated says no (exits in training
+                    // mode refuse; their onActivate still starts the level transition)
+                    bool force = body.TryGetProperty("force", out var fv) && fv.GetBoolean();
                     if (dist <= 3)
                     {
                         try { can = e.canBeActivated(hero); } catch { can = false; }
-                        if (can) { e.onActivate(hero, false); done = true; }
+                        if (can || force) { e.onActivate(hero, false); done = true; }
                     }
                     return JsonSerializer.Serialize(new { i = idx, cls = e.GetType().Name, dist, can, done });
+                }
+                case "heal":
+                {
+                    // {"cmd":"heal","v":30}: hero.heal(v). Training mode has no health flask: the
+                    // full-run planner models one (charges, heal per charge) and drinks through this.
+                    var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("heal: no hero");
+                    hero.heal(body.GetProperty("v").GetInt32());
+                    return State(0);
+                }
+                case "perks":
+                {
+                    // {"cmd":"perks"}: the mutations the level's mutation shop offers (PerkMaster.isVisible
+                    // over every P_ item of the game data), and the hero's current ones.
+                    var lvl = Game.Class.ME?.hero?._level ?? throw new InvalidOperationException("perks: no level");
+                    dc.en.inter.npc.PerkMaster pm = null;
+                    for (int i = 0; i < lvl.entities.length && pm == null; i++)
+                        pm = As<dc.en.inter.npc.PerkMaster>(lvl.entities.array[i]);
+                    var offer = new List<object>();
+                    if (pm != null)
+                    {
+                        var all = dc.Data.Class.item.all;
+                        int n = all.get_length();
+                        for (int i = 0; i < n; i++)
+                        {
+                            var row = AsVirtual<Hashlink.Virtuals.virtual_ambiantDesc_castCD_cellCost_commonProps_dlc_droppable_gameplayDesc_group_icon_id_legendAffixes_moneyCost_name_props_synergy_tags_tier1_tier2_>(all.getDyn(i));
+                            string id = row?.id?.ToString();
+                            if (id == null || !id.StartsWith("P_")) continue;
+                            bool vis;
+                            try { vis = pm.isVisible(id.AsHaxeString()); } catch { vis = false; }
+                            if (!vis) continue;
+                            var it = dc.tool._InventItem.s_fromItem(id.AsHaxeString(), null);
+                            if (it != null) offer.Add(ItemInfo(it));
+                        }
+                    }
+                    var inv = Game.Class.ME.hero.inventory;
+                    return JsonSerializer.Serialize(new { shop = pm != null, max = pm?.maxPerkHere, offer, have = Kinds(inv.getAllPerks()) });
+                }
+                case "takeperk":
+                {
+                    // {"cmd":"takeperk","id":"P_xxx"}: the hero takes that mutation (what the shop's menu
+                    // does), then the mutation room's door opens ("perkdoor").
+                    var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("takeperk: no hero");
+                    var it = dc.tool._InventItem.s_fromItem(body.GetProperty("id").GetString().AsHaxeString(), null)
+                             ?? throw new InvalidOperationException("takeperk: unknown item");
+                    hero.inventory.add(it);
+                    bool eq = hero.inventory.isEquiped(it) || hero.inventory.equip(it);
+                    bool hud = true, init = false, transform = false;
+                    hero.onEquipedItemsChange(ref hud, ref init, ref transform);
+                    return JsonSerializer.Serialize(new { equipped = eq, have = Kinds(hero.inventory.getAllPerks()) });
+                }
+                case "takescroll":
+                {
+                    // {"cmd":"takescroll","uid":u,"stat":"brutality|tactics|survival"}: the scroll on that
+                    // pedestal, the stat chosen without the choice screen (cinematic TierItemFound, no API
+                    // to pick): the stat's "...Up" item added (as the training scroll panel does), the
+                    // pedestal removed. Only a stat the scroll offers: AnyUp all three, else the letters
+                    // of its kind (B, T, S: e.g. TSUp = tactics or survival).
+                    var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("takescroll: no hero");
+                    var lvl = hero._level;
+                    int uid = body.GetProperty("uid").GetInt32();
+                    string stat = body.GetProperty("stat").GetString();
+                    dc.en.inter.UpgradeShrine sh = null;
+                    for (int k = 0; k < lvl.entities.length && sh == null; k++)
+                        if (As<dc.en.inter.UpgradeShrine>(lvl.entities.array[k]) is { } u && u.__uid == uid && !u.destroyed) sh = u;
+                    if (sh == null) throw new InvalidOperationException("takescroll: no scroll pedestal " + uid);
+                    double dist = Math.Abs(sh.cx + sh.xr - hero.cx - hero.xr) + Math.Abs(sh.cy + sh.yr - hero.cy - hero.yr);
+                    if (dist > 3) return JsonSerializer.Serialize(new { done = false, dist, reason = "too far" });
+                    string kind = sh.item?.getItemKind()?.ToString() ?? "";
+                    string letter = stat == "brutality" ? "B" : stat == "tactics" ? "T" : stat == "survival" ? "S" : null;
+                    if (letter == null) throw new InvalidOperationException("takescroll: stat " + stat);
+                    string offers = kind == "AnyUp" ? "BTS" : kind.EndsWith("Up") ? kind[..^2] : "";
+                    if (!offers.Contains(letter)) return JsonSerializer.Serialize(new { done = false, kind, reason = "not offered" });
+                    string up = letter == "B" ? "BrutalityUp" : letter == "T" ? "TacticUp" : "SurvivalUp";
+                    double life0 = hero.life, max0 = hero.maxLife;
+                    var upItem = dc.tool._InventItem.s_fromItem(up.AsHaxeString(), null);
+                    hero.inventory.add(upItem);
+                    // what picking an item does afterwards (stats, max life), then tiers recomputed
+                    try { hero.onAfterPickItem(upItem); } catch { }
+                    hero.computeTiers();
+                    hero.updateMaxLife();
+                    sh.destroy();
+                    return JsonSerializer.Serialize(new { done = true, kind, took = up, life0, max0, life = hero.life, maxLife = hero.maxLife });
+                }
+                case "takeitem":
+                {
+                    // {"cmd":"takeitem","uid":u,"slot":0|1}: the weapon / skill / amulet of that drop or
+                    // altar into the hero's slot (weapons: 0 = key 1, 1 = key 2; skills: 0 = key 3,
+                    // 1 = key 4), replacing what is there. With both slots full the game asks which
+                    // one through a prompt (the hero stays locked until answered): this skips it.
+                    var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("takeitem: no hero");
+                    var lvl = hero._level;
+                    int uid = body.GetProperty("uid").GetInt32();
+                    int slot = body.TryGetProperty("slot", out var sv) ? sv.GetInt32() : 0;
+                    Entity src = null; dc.tool.InventItem it = null;
+                    for (int k = 0; k < lvl.entities.length && src == null; k++)
+                        if (As<Entity>(lvl.entities.array[k]) is { } ek && ek.__uid == uid && !ek.destroyed)
+                        {
+                            it = (ek as dc.en.inter.ItemDrop)?.item ?? (ek as dc.en.inter.ItemAltar)?.item;
+                            if (it != null) src = ek;
+                        }
+                    if (src == null) throw new InvalidOperationException("takeitem: no item drop / altar " + uid);
+                    double dist = Math.Abs(src.cx + src.xr - hero.cx - hero.xr) + Math.Abs(src.cy + src.yr - hero.cy - hero.yr);
+                    if (dist > 3) return JsonSerializer.Serialize(new { done = false, dist, reason = "too far" });
+                    var inv = hero.inventory;
+                    string cat = it.kind?.GetType().Name;
+                    dc.tool.InventItem old = cat == "Weapon" ? inv.getEquippedWeaponOn(slot)
+                                           : cat == "Active" ? inv.getActiveOn(slot)
+                                           : cat == "Talisman" ? inv.getTalisman() : null;
+                    if (old != null) inv.replace(old, it);
+                    else { inv.add(it); if (!inv.isEquiped(it)) inv.equip(it); }
+                    src.destroy();
+                    // rebuild the weapon / skill objects from the slots: without this the hero kept
+                    // swinging the old weapon (same damage per hit) while the slot held the new one
+                    bool hud = true, init = false, transform = false;
+                    hero.onEquipedItemsChange(ref hud, ref init, ref transform);
+                    try { hero.onAfterPickItem(it); } catch { }
+                    hero.computeTiers();
+                    hero.updateMaxLife();
+                    return JsonSerializer.Serialize(new { done = true, cat, took = it.getItemKind()?.ToString(),
+                        replaced = old?.getItemKind()?.ToString(), equipped = inv.isEquiped(it) });
+                }
+                case "perkdoor":
+                {
+                    // {"cmd":"perkdoor"}: open the door of every mutation room (PerkMaster.setDoor):
+                    // in a run it opens once a mutation is picked. Stand-in until the agent picks one.
+                    var lvl = Game.Class.ME?.hero?._level ?? throw new InvalidOperationException("perkdoor: no level");
+                    // setDoor alone does not stick (the PerkMaster closes it again while a mutation
+                    // can still be picked): no mutation left to pick here, and its door forced open.
+                    int n = 0, doors = 0;
+                    var pms = new List<dc.en.inter.npc.PerkMaster>();
+                    for (int i = 0; i < lvl.entities.length; i++)
+                        if (As<dc.en.inter.npc.PerkMaster>(lvl.entities.array[i]) is { } pm && !pm.destroyed)
+                        {
+                            pm.maxPerkHere = 0;
+                            pm.setDoor(true);
+                            pms.Add(pm); n++;
+                        }
+                    for (int i = 0; i < lvl.entities.length; i++)
+                        if (As<dc.en.inter.door.TriggeredDoor>(lvl.entities.array[i]) is { } d && !d.destroyed)
+                            foreach (var pm in pms)
+                                if (Math.Abs(d.cx - pm.cx) <= 15 && Math.Abs(d.cy - pm.cy) <= 4)
+                                {
+                                    d.openFast(d.cx >= pm.cx ? 1 : -1, null);
+                                    doors++;
+                                    break;
+                                }
+                    return JsonSerializer.Serialize(new { perkMasters = n, doors });
                 }
                 case "clearmobs":
                 {
@@ -627,8 +796,9 @@ namespace RLBridge
                     // Load a level by its map id (what a door does), hero fully healed first.
                     // The caller then steps frames until "level" and "boss" in the state show it.
                     // only from inside a game: at the main menu LevelTransition crashes the game
+                    // "heal": false keeps his life (chaining levels like a run does)
                     var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("goto: no game running (send \"train\" first)");
-                    hero.fullHeal();
+                    if (!body.TryGetProperty("heal", out var hv) || hv.GetBoolean()) hero.fullHeal();
                     boss = null;
                     delayTraceUntil = dc.hxd.Timer.Class.frameCount + 150;
                     dc.cine._LevelTransition.s_goto(body.GetProperty("level").GetString().AsHaxeString());
@@ -657,6 +827,8 @@ namespace RLBridge
                 }
                 case "inventory":
                     return Inventory();
+                case "items":
+                    return JsonSerializer.Serialize(new { items = Items() });
                 case "controller":
                 {
                     // Why the hero ignores input: his ControllerAccess and its Controller. Input is
@@ -736,6 +908,9 @@ namespace RLBridge
         // lootGen.finalizeItem rolls them), at item level "level" (null = the game default).
         // Scroll level N = N-1 "...Up" items in the inventory, as in the training scroll panel
         // (TierSelectFree.equipTier). The hero ends fully healed.
+        // "maxlife": true also recomputes max life for the new gear and scrolls (updateMaxLife); off by
+        // default: the boss DQN was trained without it. Max life comes from the survival scrolls and
+        // the amulet: survival 1 / 2 / 3 = 100 / 170 / 239 with the start gear, in any level (2026-12-10).
         string Loadout(JsonElement body)
         {
             var hero = Game.Class.ME?.hero ?? throw new InvalidOperationException("no hero");
@@ -767,6 +942,7 @@ namespace RLBridge
             bool t = true, f = false;
             hero.onEquipedItemsChange(ref t, ref f, ref f);
             hero.computeTiers();
+            if (body.TryGetProperty("maxlife", out var ml) && ml.ValueKind == JsonValueKind.True) hero.updateMaxLife();
             hero.fullHeal();
             if (failed.Count > 0) Logger.Warning("RLBridge loadout: {f}", string.Join("; ", failed));
             return JsonSerializer.Serialize(new { failed, inventory = InventoryObj() });
@@ -778,10 +954,15 @@ namespace RLBridge
             if (hero == null) return null;
             var inv = hero.inventory;
             var all = new List<object>();
+            var gear = new List<object>();
             var arr = inv.items;
             for (int i = 0; i < arr.length; i++)
                 if (As<dc.tool.InventItem>(arr.array[i]) is { } ii)
-                    all.Add(new { kind = ii.getItemKind()?.ToString(), equipped = inv.isEquiped(ii) });
+                {
+                    bool eq = inv.isEquiped(ii);
+                    all.Add(new { kind = ii.getItemKind()?.ToString(), equipped = eq });
+                    if (eq) gear.Add(ItemInfo(ii));
+                }
             bool w = false;
             return new
             {
@@ -793,10 +974,80 @@ namespace RLBridge
                 training = Game.Class.ME.isTraining(),
                 perks = Kinds(inv.getAllPerks()),
                 items = all,
+                gear,
+                // what each key uses: weapons on 1 / 2, skills on 3 / 4
+                weapons = new[] { inv.getEquippedWeaponOn(0)?.getItemKind()?.ToString(), inv.getEquippedWeaponOn(1)?.getItemKind()?.ToString() },
+                skills = new[] { inv.getActiveOn(0)?.getItemKind()?.ToString(), inv.getActiveOn(1)?.getItemKind()?.ToString() },
             };
         }
 
         string Inventory() => JsonSerializer.Serialize(InventoryObj());
+
+        // What the full-run agent's item choice (an LLM) is told about an item. Every getter can
+        // throw on some item kinds: each is tried on its own.
+        static Dictionary<string, object> ItemInfo(dc.tool.InventItem it)
+        {
+            var d = new Dictionary<string, object>();
+            void Try(string k, Func<object> f) { try { d[k] = f(); } catch { } }
+            Try("kind", () => it.getItemKind()?.ToString());
+            Try("cat", () => it.kind?.GetType().Name);
+            Try("name", () => { bool n = false; return it.getOnlyName(ref n)?.ToString(); });
+            Try("level", () => it.getAdjustedItemLevel());
+            Try("dps", () => it.getBaseWeaponDPS(false));
+            Try("shield", () => it.getShieldAbsorb());
+            Try("price", () => it.getDefaultPriceWithAffixes());
+            Try("tiers", () => new[] { "Brutality", "Tactic", "Survival" }.Where(t => it.isTierCategory(t.AsHaxeString())).ToArray());
+            Try("desc", () => it.getGameplayDesc(null)?.ToString());
+            // a skill's cooldown in seconds at the hero's current scroll levels (the fight policies
+            // track when it is ready: the game keeps cooldowns in an int-keyed table)
+            if (it.kind?.GetType().Name == "Active")
+                Try("cooldown", () =>
+                {
+                    var inv = Game.Class.ME.hero.inventory;
+                    bool w = false;
+                    return it.getActiveCooldown(inv.countBrutalityUp(ref w) + 1, inv.countTacticUp(ref w) + 1, inv.countSurvivalUp(ref w) + 1);
+                });
+            // the game data's item group and tags (tell a melee weapon from a bow / thrown one)
+            Try("group", () => it._itemData?.group);
+            Try("tags", () =>
+            {
+                var a = it._itemData?.tags;
+                var l = new List<string>();
+                for (int i = 0; a != null && i < a.length; i++) l.Add(DataStr(a.array[i]));
+                return l;
+            });
+            return d;
+        }
+
+        // A game-data row as text: its properties (name=value), or ToString.
+        static string DataStr(object o)
+        {
+            if (o == null) return null;
+            var ps = o.GetType().GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly);
+            if (ps.Length == 0) return o.ToString();
+            return string.Join(",", ps.Select(p => { try { return p.Name + "=" + p.GetValue(o); } catch { return p.Name + "=?"; } }));
+        }
+
+        static List<object> Items()
+        {
+            var lvl = Game.Class.ME?.hero?._level ?? throw new InvalidOperationException("items: no level");
+            var list = new List<object>();
+            for (int i = 0; i < lvl.entities.length; i++)
+            {
+                if (As<Entity>(lvl.entities.array[i]) is not { } e || e.destroyed) continue;
+                // drops and altars (weapons, skills, amulets), scroll pedestals (UpgradeShrine),
+                // rune-sealed scroll pedestals (RunicShrine)
+                dc.tool.InventItem it = (e as dc.en.inter.ItemDrop)?.item ?? (e as dc.en.inter.ItemAltar)?.item
+                                        ?? (e as dc.en.inter.UpgradeShrine)?.item ?? (e as dc.en.inter.RunicShrine)?.item;
+                if (it == null) continue;
+                var d = ItemInfo(it);
+                d["i"] = i; d["uid"] = e.__uid; d["cls"] = e.GetType().Name; d["cx"] = e.cx; d["cy"] = e.cy;
+                if (e is dc.en.inter.ItemDrop dr) { d["locked"] = dr.pickLocked; d["armory"] = dr.inArmory; }
+                if (e is dc.en.inter.RunicShrine rs) { d["sealed"] = rs.isSealed; d["runes"] = rs.neededRunes; }
+                list.Add(d);
+            }
+            return list;
+        }
 
         static List<string> Kinds(dc.hl.types.ArrayObj arr)
         {
@@ -1024,14 +1275,20 @@ namespace RLBridge
                     if (As<Entity>(lvl.entities.array[i]) is not { } e) continue;
                     var m = e as dc.en.Mob;
                     var x = e as dc.en.inter.Exit;
+                    var el = e as dc.en.inter.Elevator;
                     bool alive;
                     try { alive = !e.destroyed && e.isAlive(); } catch { alive = !e.destroyed; }
                     list.Add(new
                     {
-                        i, cls = e.GetType().Name, cx = e.cx, cy = e.cy, xr = e.xr, yr = e.yr,
+                        i, uid = e.__uid, cls = e.GetType().Name, cx = e.cx, cy = e.cy, xr = e.xr, yr = e.yr,
                         life = e.life, maxLife = e.maxLife, alive,
                         mob = m != null, elite = m?.elite,
                         dest = x?.destLevel?.ToString(), locked = x?.locked,
+                        elev = el == null ? null : new
+                        {
+                            xLeft = el.xLeft, xRight = el.xRight, yTop = el.yTop, yBottom = el.yBottom,
+                            moving = el.isMoving(), ready = el.isReady(), dir = el.moveDir,
+                        },
                     });
                 }
             return JsonSerializer.Serialize(new { level = LevelId(), entities = list });

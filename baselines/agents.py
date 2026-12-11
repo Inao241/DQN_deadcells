@@ -283,8 +283,11 @@ class BTRAgent:
         net_kw = dict(model_size=cfg["model_size"], spectral=cfg["spectral"], noisy=cfg["noisy"],
                       maxpool_size=cfg["maxpool_size"], num_tau=cfg["num_tau"], n_cos=cfg["n_cos"],
                       linear_size=cfg["linear_size"], dueling=cfg["dueling"])
-        self.net = ImpalaIQN(N_JOINT, **net_kw).to(device)
-        self.tgt = ImpalaIQN(N_JOINT, **net_kw).to(device)
+        # n_actions: 15 (the boss env's joint actions) unless the config says otherwise (the
+        # full-run agent's mob env, fullrun/modules/mob_env.py, adds two skill keys: 21)
+        self.n_actions = int(cfg.get("n_actions", N_JOINT))
+        self.net = ImpalaIQN(self.n_actions, **net_kw).to(device)
+        self.tgt = ImpalaIQN(self.n_actions, **net_kw).to(device)
         self.tgt.load_state_dict(self.net.state_dict())
         for p in self.tgt.parameters():
             p.requires_grad_(False)
@@ -329,7 +332,7 @@ class BTRAgent:
         c = self.cfg
         if self.env_steps < self.min_sampling or not c["noisy"] or (self.env_steps < self.eps_disable_at and c["eps_disable"]):
             if self.rng.random() < self.eps:
-                a = int(self.rng.integers(N_JOINT))
+                a = int(self.rng.integers(self.n_actions))
         return a
 
     def observe(self, obs, info, a, r, term, trunc, next_obs, next_info):

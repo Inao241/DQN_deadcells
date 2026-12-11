@@ -1,10 +1,10 @@
 """Navigate option (L1): get the hero to a target cell / exit / entity, closed loop.
 
-    res = navigate(b, {"exit": "T_Courtyard"})          # or {"cell": [cx, cy]}, {"entity": i}
+    res = navigate(b, {"exit": "T_Courtyard"})          # or {"cell": [cx, cy]}, {"entity": i}, {"uid": u}
 
 Plans on the level's navigation graph (nav/graph.py), runs one segment at a time
 (nav/controller.py) and replans from where the hero really is. An edge that fails twice is dropped
-from the graph (and given back, up to twice, if nothing else leads on). A target that is cut off by a door a pressure plate opens: the plate first.
+from the graph (and given back, up to MAX_RESTORES times, if nothing else leads on). A target that is cut off by a door a pressure plate opens: the plate first.
 
 stop(hero) -> reason or None, checked every few frames (e.g. "a mob is near"): navigation ends there
 with status "interrupted" and that reason.
@@ -18,7 +18,10 @@ import time
 
 from bridge import get_map
 from nav.controller import Controller, Interrupted
-from nav.graph import OPENABLE_DOORS, NavGraph, triggered_door_cells
+from nav.graph import OPENABLE_DOORS, NavGraph, proximity_doors, triggered_door_cells
+
+
+MAX_RESTORES = 4
 
 
 def _entities(b):
@@ -39,6 +42,10 @@ def goal_nodes(G, target, ents):
             e = next((e for e in ents if e["dest"] == target["exit"]), None)
             if e is None:
                 raise ValueError(f"navigate: no exit to {target['exit']} in this level")
+        elif "uid" in target:                     # stable; entity indices shift when one is removed
+            e = next((e for e in ents if e.get("uid") == target["uid"]), None)
+            if e is None:
+                raise ValueError(f"navigate: no entity with uid {target['uid']}")
         else:
             e = next((e for e in ents if e["i"] == target["entity"]), None)
             if e is None:
@@ -54,7 +61,7 @@ def goal_nodes(G, target, ents):
 def navigate(b, target, max_frames=7200, verbose=False, stop=None, _depth=0):
     t0 = time.perf_counter()
     m, ents = get_map(b), _entities(b)
-    ctl = Controller(b, doors=_doors(ents), stop=stop)
+    ctl = Controller(b, doors=_doors(ents), stop=stop, waits=proximity_doors(ents))
     log = ctl.log
     life0 = ctl.hero().life
     G = NavGraph(m, ents, verbose=False)
@@ -91,7 +98,9 @@ def navigate(b, target, max_frames=7200, verbose=False, stop=None, _depth=0):
             if node is None:
                 return result("fail", f"hero at ({h.cx}, {h.cy}) is on no known cell")
             path = G.astar(node, goals)
-            if path is None and dropped and restores < 2:
+            # up to 4: a jump the controller misses 2-3 times in a row (PrisonStart seed 2, the double
+            # jump up from (111, 84)) used both restores, then the search fell back on a plate
+            if path is None and dropped and restores < MAX_RESTORES:
                 # the edges that failed may be the only way on (an unlucky landing): give them back
                 for n, e in dropped:
                     G.edges[n].append(e)
@@ -116,7 +125,7 @@ def navigate(b, target, max_frames=7200, verbose=False, stop=None, _depth=0):
                     return result("fail", f"pressure plate {plate}: {sub['reason']}")
                 ctl.step(frames=40)                       # the door opens
                 m, ents = get_map(b), _entities(b)
-                ctl.doors = _doors(ents)
+                ctl.doors, ctl.waits = _doors(ents), proximity_doors(ents)
                 G = NavGraph(m, ents, verbose=False)
                 goals = goal_nodes(G, target, ents)
                 replans += 1
@@ -147,17 +156,17 @@ def navigate(b, target, max_frames=7200, verbose=False, stop=None, _depth=0):
 
 
 def plate_pairs(ents):
-    """{TriggeredDoor entity index: (cx, cy) of the PressurePlate that opens it}. The level creates
-    each plate together with its door: their entity indices are adjacent (all 6 pairs of seeds 4, 20
-    and 1234); otherwise the nearest plate."""
+    """{TriggeredDoor entity index: [(cx, cy) of the PressurePlates that open it]}. The level
+    creates each plate together with its door: their entity indices are adjacent (all 6 pairs of
+    seeds 4, 20 and 1234; Promenade has doors with a plate on each side, at i - 1 and i + 1);
+    otherwise the nearest plate."""
     plates = {e["i"]: (e["cx"], e["cy"]) for e in ents if e["cls"] == "PressurePlate"}
     out = {}
     for d in ents:
         if d["cls"] != "TriggeredDoor" or not plates:
             continue
-        i = next((j for j in (d["i"] + 1, d["i"] - 1) if j in plates), None)
-        out[d["i"]] = plates[i] if i is not None else min(
-            plates.values(), key=lambda p: math.hypot(p[0] - d["cx"], p[1] - d["cy"]))
+        mine = [plates[j] for j in (d["i"] + 1, d["i"] - 1) if j in plates]
+        out[d["i"]] = mine or [min(plates.values(), key=lambda p: math.hypot(p[0] - d["cx"], p[1] - d["cy"]))]
     return out
 
 
@@ -177,9 +186,13 @@ def _plate_for(m, ents, node, goals, max_doors=3):
             for i in doors:
                 if i in opened or i not in pairs:
                     continue
-                plate = pairs[i]
-                pn = {n for n in G.nodes if abs(n[0] - plate[0]) <= 1 and n[1] == plate[1]}
-                if not pn or G.astar(node, pn) is None:
+                plate = None
+                for p in pairs[i]:
+                    pn = {n for n in G.nodes if abs(n[0] - p[0]) <= 1 and n[1] == p[1]}
+                    if pn and G.astar(node, pn) is not None:
+                        plate = p
+                        break
+                if plate is None:
                     continue
                 key = tuple(sorted(opened + (i,)))
                 if key in seen:

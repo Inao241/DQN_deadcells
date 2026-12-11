@@ -8,7 +8,9 @@ bullets near the hero), the first rule that applies:
    a grenade within GRENADE_R cells -> roll away from it;
 2. a Shield mob facing us (it blocks every frontal hit) -> roll through it, then hit its back;
 3. the nearest mob at about our height: walk to it (not while it winds up an attack out of our
-   reach: walking into a Zombie's leap was the main way to die), and in reach tap the weapon key.
+   reach: walking into a Zombie's leap was the main way to die), and in reach tap the weapon key;
+   within SKILL_RANGE, facing it, fire a skill (slot 0 / 1, whichever is equipped and was not fired
+   for SKILL_PERIOD frames: a press while it cools down does nothing).
 Ends when no mob is left within radius (success), when the hero dies (dead), when life drops below
 flee_below (flee), when no mob at our height is left for a while (unreachable) or at max_frames
 (timeout). Result like navigate's: {"status", "frames", "hp_lost", "kills", "left", "reason", "log"}.
@@ -16,7 +18,7 @@ flee_below (flee), when no mob at our height is left for a while (unreachable) o
 All constants measured in the game on PrisonStart at 1 boss cell, StartSword + StartShield
 (2026-12-09; README, M2).
 """
-from bridge import ATTACK, LEFT, RIGHT, ROLL
+from bridge import ATTACK, LEFT, RIGHT, ROLL, SKILL1, SKILL2
 from nav.controller import Hero
 
 DIRKEY = {-1: LEFT, 1: RIGHT}
@@ -35,6 +37,8 @@ ATTACKS = {
     ("Shield", "dash"): 8.0,       # charge 22-46, wind-up 48, hit ~8 frames after
     ("Rat", "nibble"): 6.0,        # leap 12-17, wind-up 30, hit ~10 frames after
 }
+DEFAULT_REACH = 3.0          # cells, for attacks not measured above (Promenade / Ramparts mobs):
+                             # rolling under a mob is safe from every melee attack measured so far
 DODGE_AT = 12                # roll when the wind-up has this many frames left
 GRENADE_R = 3.5              # cells: roll away from a grenade this close (it explodes ~90 frames
                              # after the throw, 37 damage)
@@ -42,6 +46,8 @@ FRONT_BLOCKERS = ("Shield",)
 ROLL_CD = 28                 # frames between two rolls (a roll lasts ~22)
 ROLL_HOLD = 20               # frames after a roll press with only its direction held: an attack or
                              # turn pressed meanwhile cuts the roll short (moved 0-0.5 cells, not 2.2)
+SKILL_RANGE = 4.0            # cells: fire skills at a mob this close (grenades, turrets, traps land near)
+SKILL_PERIOD = 90            # frames between two presses of the same skill key
 UNREACHABLE_AFTER = 20       # frames with no mob at our height before giving up
 
 
@@ -82,6 +88,8 @@ def fight_mobs(b, radius=10, max_frames=1800, flee_below=0.0, verbose=False, tra
     frames, last_roll, press, dead, away, roll_d = 0, -ROLL_CD, 0, False, 0, 1
     seen, log = set(), []
     last_atk = {}                        # uid -> (skill id, frame its wind-up was last seen)
+    skills = [k for k, sk in zip((SKILL1, SKILL2), b.call(cmd="inventory").get("skills") or []) if sk]
+    last_skill = {k: -SKILL_PERIOD for k in skills}
 
     def result(status, reason=""):
         r = b.call(cmd="mobs", r=radius)
@@ -105,7 +113,9 @@ def fight_mobs(b, radius=10, max_frames=1800, flee_below=0.0, verbose=False, tra
                 last_atk[_id(m)] = (m["atk"]["id"], frames)
         if dead:
             return result("dead")
-        if not mobs:
+        close_shot = any(g["cls"].endswith("Grenade") and abs(g["x"] - h.x) <= GRENADE_R and abs(g["y"] - h.y) <= 3
+                         for g in shots)
+        if not mobs and not close_shot:
             return result("success")
         if h.life / maxlife < flee_below:
             return result("flee", f"life {h.life}/{maxlife}")
@@ -118,8 +128,8 @@ def fight_mobs(b, radius=10, max_frames=1800, flee_below=0.0, verbose=False, tra
         danger = None                    # ("toward" | "away", x of what to dodge)
         for m in mobs:
             a = m.get("atk")
-            reach = a and ATTACKS.get((m["cls"], a["id"]))
-            if reach and abs(m["y"] - hy) <= SAME_LEVEL and abs(m["x"] - hx) <= reach and _left(m) <= DODGE_AT:
+            reach = a and ATTACKS.get((m["cls"], a["id"]), DEFAULT_REACH)
+            if reach and _left(m) is not None and abs(m["y"] - hy) <= SAME_LEVEL and abs(m["x"] - hx) <= reach and _left(m) <= DODGE_AT:
                 danger = ("toward", m["x"])
                 why = f"{m['cls']} {a['id']} in {_left(m):.0f}"
                 break
@@ -166,6 +176,12 @@ def fight_mobs(b, radius=10, max_frames=1800, flee_below=0.0, verbose=False, tra
                 if press % ATTACK_PERIOD == 0:
                     keys.append(ATTACK)
                 press += 2
+            if dist <= SKILL_RANGE and h.h.get("dir") == d and not (keys and keys[-1] == ROLL):
+                k = next((k for k in skills if frames - last_skill[k] >= SKILL_PERIOD), None)
+                if k is not None:
+                    keys = [x for x in keys if x != ATTACK] + [k]
+                    last_skill[k] = frames
+                    note(ev="skill", key=k, mob=m["cls"], dist=round(dist, 1))
         else:
             away += 2                                        # e.g. still in the air: wait a little
             if away >= UNREACHABLE_AFTER:

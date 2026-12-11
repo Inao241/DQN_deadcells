@@ -23,3 +23,7 @@ dcmod/obs_check/
 
 # fullrun: generated maps, renders and test results (python fullrun/mapdump.py, fullrun/tests/*)
 fullrun/out/
+
+# fullrun: training runs, demonstrations and logs (large / regenerable)
+fullrun/runs/
+fullrun/*.log
