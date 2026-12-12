@@ -1,0 +1,35 @@
+# SB3 PPO adapted to this setting (1 env, 180k env steps). Run as the "ppo_tuned" baseline:
+#     python run_baselines.py --algos ppo_tuned ...   (= train.py --algo ppo --config configs/ppo_tuned.yaml
+#                                                        --run-dir <runs-root>/ppo_tuned/seed<S>)
+# No hyperparameter search: SB3 2.7.1's own defaults, which are made for few envs, plus ent_coef 0.01, and
+# lr 1e-4 + target_kl 0.03 (see below).
+# Why, from the zoo-"atari" runs (configs/ppo.yaml, runs_baselines_mod/ppo):
+#   * that config is made for 8 envs x 10M frames; with 1 env it does one 128-sample minibatch x 4 epochs per
+#     128 steps = ~5.6k gradient steps in 180k steps. Here: 2048-step rollouts, 32 minibatches of 64 x 10 epochs
+#     = ~28k gradient steps (each transition used 10 times instead of 4).
+#   * lr and clip annealed linearly to 0 froze the policy for the last third of the budget (approx_kl ~1e-4 after
+#     120k), exactly the window of the primary score: constant here.
+#   * the policy's entropy fell from 2.7 to ~0.7 within 15-45k steps: ent_coef 0.01 kept (SB3 default is 0).
+# First try with SB3's lr 3e-4 (2026-12-06, stopped by a game exit at 16k steps): approx_kl grew every update,
+# 0.02 -> 0.105, clip fraction 0.62, the play no better than random, i.e. 10 epochs at 3e-4 move the policy too
+# far per update. lr 1e-4 (KL scales ~ lr^2) keeps all ~28k gradient steps with smaller ones; target_kl 0.03 only
+# stops an update's epochs early if KL still runs away (SB3 stops at 1.5 x target_kl).
+# Network unchanged (= CnnPolicy's, as in configs/ppo.yaml), so only the optimisation settings differ.
+algo: ppo
+ppo:
+  n_steps: 2048               # SB3 default
+  n_epochs: 10                # SB3 default
+  batch_size: 64              # SB3 default
+  learning_rate: 1.0e-4       # constant (SB3 default 3e-4: KL ran away, see above)
+  target_kl: 0.03             # SB3 default none
+  clip_range: 0.2             # SB3 default, constant
+  vf_coef: 0.5
+  ent_coef: 0.01              # SB3 default 0.0; kept from the zoo config against the early entropy collapse
+  gamma: 0.99
+  gae_lambda: 0.95
+  max_grad_norm: 0.5
+policy_kwargs:                # = CnnPolicy's network (NatureCNN 512 + linear heads), as in configs/ppo.yaml
+  cnn_output_dim: 512
+  pi: []
+  vf: []
+  share_features_extractor: true

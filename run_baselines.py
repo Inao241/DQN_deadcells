@@ -4,6 +4,7 @@ every algorithm, ... (so a stopped queue leaves complete seeds across all algori
     python run_baselines.py --plan                                  # show the order
     python run_baselines.py --seeds 0 1 2                           # all algorithms
     python run_baselines.py --algos dqn btr ppo --seeds 0 1 2
+    python run_baselines.py --algos ppo_tuned --seeds 0 1 2         # a variant (VARIANTS below)
     python run_baselines.py --seeds 0 1 --extra="--mock --budget 3000"   # smoke test
 
 Finished runs (DONE) are skipped, an unfinished one continues from its resume.pt; re-run the
@@ -19,6 +20,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ALGOS = ["random", "dqn", "rainbow", "btr", "ppo"]
+# Variants: an algorithm with another config, in its own run dir <runs-root>/<variant>/seed<S>.
+VARIANTS = {"ppo_tuned": ("ppo", os.path.join("configs", "ppo_tuned.yaml"))}
 
 
 def plan(algos, seeds):
@@ -27,7 +30,8 @@ def plan(algos, seeds):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--algos", nargs="+", default=DEFAULT_ALGOS)
+    p.add_argument("--algos", nargs="+", default=DEFAULT_ALGOS,
+                   help="algorithms (train.py --algo) or variants (%s)" % ", ".join(sorted(VARIANTS)))
     p.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
     p.add_argument("--runs-root", default="runs_baselines")
     p.add_argument("--extra", default="", help='extra train.py args, e.g. "--mock --budget 3000"')
@@ -55,8 +59,12 @@ def main(argv=None):
         run_dir = os.path.join(a.runs_root, algo, "seed%d" % seed)
         if os.path.exists(os.path.join(run_dir, "DONE")):
             continue
-        cmd = [sys.executable, os.path.join(HERE, "train.py"), "--algo", algo, "--seed", str(seed),
-               "--runs-root", a.runs_root, "--backend", a.backend, "--mod-port", str(a.mod_port)] + shlex.split(a.extra)
+        base, config = VARIANTS.get(algo, (algo, None))
+        cmd = [sys.executable, os.path.join(HERE, "train.py"), "--algo", base, "--seed", str(seed),
+               "--runs-root", a.runs_root, "--backend", a.backend, "--mod-port", str(a.mod_port)]
+        if config:
+            cmd += ["--config", config, "--run-dir", run_dir]
+        cmd += shlex.split(a.extra)
         say("[%d/%d] start %s seed %d: %s" % (i, len(queue), algo, seed, " ".join(cmd[1:])))
         t0 = time.time()
         code = subprocess.call(cmd, cwd=HERE)

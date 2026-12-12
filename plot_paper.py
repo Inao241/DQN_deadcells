@@ -82,10 +82,12 @@ N_BOOT = 5000
 # Baseline algorithms (train.py / run_baselines.py, BASELINES.md), put next to the ablation in combined.png when
 # --baselines names their runs root. Their own colors (validated as a line set, adjacent pairs): within a panel
 # every method has its own hue, and every mark also carries its name (tick label / legend).
-BASELINES = ["dqn", "ppo", "rainbow", "btr"]
-BL_LABEL = {"dqn": "DQN (Mnih et al. 2015)", "ppo": "PPO", "rainbow": "Rainbow", "btr": "BTR"}
-BL_TICK = {"dqn": "DQN\n(Mnih et al.\n2015)", "ppo": "PPO", "rainbow": "Rainbow", "btr": "BTR"}
-BL_COLOR = {"dqn": "#008a17", "ppo": "#d6489a", "rainbow": "#5a4fcf", "btr": "#ec4647"}
+BASELINES = ["dqn", "ppo", "ppo_tuned", "rainbow", "btr"]
+BL_LABEL = {"dqn": "DQN (Mnih et al. 2015)", "ppo": "PPO", "ppo_tuned": "PPO (tuned)", "rainbow": "Rainbow",
+            "btr": "BTR"}
+BL_TICK = {"dqn": "DQN\n(Mnih et al.\n2015)", "ppo": "PPO", "ppo_tuned": "PPO\n(tuned)", "rainbow": "Rainbow",
+           "btr": "BTR"}
+BL_COLOR = {"dqn": "#008a17", "ppo": "#d6489a", "ppo_tuned": "#9a6324", "rainbow": "#5a4fcf", "btr": "#ec4647"}
 
 
 def read(path):

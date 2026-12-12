@@ -92,6 +92,29 @@ no distributional head, noisy nets or n-step returns.
 
 The exact values SB3 used are written to `<run>/ppo_effective_hparams.json`.
 
+#### PPO (tuned): `configs/ppo_tuned.yaml`, run as `run_baselines.py --algos ppo_tuned`
+
+The zoo `atari` entry is made for 8 envs and 10M frames. With 1 env and 180k steps it did only ~5.6k gradient
+steps (one 128-sample minibatch x 4 epochs per 128 steps), its linear annealing froze the policy for the last
+third of the budget (approx_kl ~1e-4 after 120k steps), and its entropy fell from 2.7 to ~0.7 within 15-45k
+steps. No run won a fight (runs_baselines_mod/ppo). The tuned variant takes SB3's own defaults, which are made
+for few envs, and keeps ent_coef 0.01. With SB3's lr 3e-4 the first try's approx_kl grew every update (0.02 to
+0.105 within 16k steps, clip fraction 0.62) while the play stayed at random level, so lr is 1e-4 (KL scales about
+with lr^2) and target_kl 0.03 stops an update's epochs if KL still runs away. There was no hyperparameter search.
+The network and everything else are unchanged. Run dir: `<runs-root>/ppo_tuned/seed<S>`.
+
+| Hyperparameter | PPO (tuned) | PPO (zoo atari) |
+|---|---|---|
+| n_steps (rollout) | 2048 | 128 |
+| batch_size | 64 (32 minibatches) | 256 set -> 128 used (1 minibatch) |
+| n_epochs | 10 | 4 |
+| learning rate | 1e-4 constant | 2.5e-4 linear to 0 |
+| target_kl | 0.03 (epochs stop at approx_kl > 0.045) | none |
+| clip range | 0.2 constant | 0.1 linear to 0 |
+| ent_coef | 0.01 (SB3 default 0) | 0.01 |
+| gradient steps in 180k env steps | up to ~28k (batch 64; fewer if target_kl stops epochs) | ~5.6k (batch 128) |
+| rest | as PPO above | |
+
 ### BTR (Clark et al., ICML 2025; github.com/VIPTankz/BTR)
 
 | Hyperparameter | Value used | BTR (repo main.py / Agent.py = paper Table D6) |

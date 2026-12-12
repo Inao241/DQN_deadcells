@@ -27,3 +27,8 @@ fullrun/out/
 # fullrun: training runs, demonstrations and logs (large / regenerable)
 fullrun/runs/
 fullrun/*.log
+
+# local training-run folders (tens of GB; summaries live in results_mod/ and reports/)
+runs_*/
+runs/
+_to_delete/
