@@ -262,6 +262,11 @@ M3 又加了（详细说明在 mod 文件头）：
 - 结论：FightMobs 先用规则版（模仿版水平相同，可作备选）。PPO 没提升，大概是因为死亡太稀疏、太嘈杂，而且奖励把造成伤害和掉血看得一样重，不鼓励保命。要继续的话，先把奖励改成以保命为主再训几百万步。
 - 续训：`python fullrun/train_mobs_ppo.py --ports 5556,5557,5558,5559 --init fullrun/runs/mobs_bc/dagger3/final.pt --kl-init 0.5 --vf-warmup 20 --no-prev --lr 5e-5 --ent 0 --run-dir fullrun/runs/mobs_ppo/bc_seed0`（有 `resume.pt` 就从第 300 轮接着跑）。
 - 多开：`dcmod/launch_instance.ps1 -Index k` 把游戏目录复制成 `DeadCellsMod_{k+1}`，端口 5555 + k；要设 `DOTNET_ROOT`（脚本里设了），否则启动器报 0x80008081。实例跑约 3 小时后会无声崩溃一次，训练靠 `resume.pt` 续上。
+- 多开扩展（2026-12-12 实测）：
+  - 随机动作、每个游戏一个进程：1 / 2 / 4 / 6 开合计 64 / 107 / 165 / 282 步/秒，基本线性；整机 CPU 只用约 16%。每个游戏约占 1.8 GB 内存，采样进程（带 torch）约 0.4 GB，所以 32 GB 的机器最多开 7–8 个。
+  - 原来的多线程采样从 4 开起就卡在约 150–165 步/秒（GIL）。现在 `train_mobs_ppo.py` 改成每个游戏一个进程、各带一份 CPU 上的网络（单步前向约 0.5 ms）。一轮的步数 rollout × 游戏数由各进程共用，跑得快的多采，不用等最慢的那个。
+  - 同样的设置（6 开，从 `dagger3` 开始，8 轮）：新版平均约 260–310 步/秒，旧版约 165 步/秒。
+  - 剩下的大头是重置（换关、找怪）：每轮占 1–70% 的时间，单次重置有时要好几秒。
 
 **FightBoss（打 Boss）**：[modules/fight_boss.py](modules/fight_boss.py)，M3
 
